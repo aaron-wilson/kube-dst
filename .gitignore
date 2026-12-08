@@ -1,0 +1,24 @@
+# Build output (also holds simulator traces under target/kube-dst/)
+/target
+
+# Local working notes, kept out of the public tree
+/AGENTS.md
+/CONTROL.md
+/PLAN.md
+/OPERATOR_CHECKLIST.md
+/private-docs/
+
+# docs/ publishes a single file
+/docs/*
+!/docs/DEEP_DIVE.md
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
