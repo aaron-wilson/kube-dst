@@ -108,8 +108,8 @@ impl Store {
         stamp_type(&mut obj, &key.gvk)?;
         let existing = self.get(key)?.clone();
         if meta::get(&obj, "name").is_some_and(|n| n != key.name) {
-            return Err(StoreError::Invalid(format!(
-                "name in body does not match {}",
+            return Err(StoreError::BadRequest(format!(
+                "the name of the object does not match the name on the URL ({})",
                 key.name
             )));
         }

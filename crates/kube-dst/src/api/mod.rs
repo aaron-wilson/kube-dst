@@ -1,0 +1,113 @@
+//! The simulated Kubernetes API server, exposed as a `tower::Service` so an
+//! ordinary `kube::Client` can be built on top of it with no network involved.
+
+mod handlers;
+mod registry;
+mod request;
+mod response;
+
+pub use registry::{Registry, ResourceType, ScopeKind};
+pub use response::ResponseBody;
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use futures::future::BoxFuture;
+use http::{Method, Request, Response};
+use http_body_util::BodyExt;
+use tower::Service;
+
+use crate::cluster::Cluster;
+use handlers::Addressed;
+
+/// The simulated API server: routes REST requests for registered resource types
+/// to the cluster's ground-truth store.
+#[derive(Debug, Clone)]
+pub struct ApiServer {
+    cluster: Cluster,
+    registry: Arc<Registry>,
+}
+
+impl ApiServer {
+    /// A server for `cluster` serving the types in `registry`.
+    pub fn new(cluster: Cluster, registry: Registry) -> Self {
+        Self {
+            cluster,
+            registry: Arc::new(registry),
+        }
+    }
+
+    /// A `kube::Client` whose every request is served by this simulator.
+    /// Must be called inside a tokio runtime: the client spawns a buffer task.
+    pub fn client(&self, default_namespace: &str) -> kube::Client {
+        kube::Client::new(self.clone(), default_namespace)
+    }
+
+    async fn handle(self, request: Request<kube::client::Body>) -> Response<ResponseBody> {
+        let (parts, body) = request.into_parts();
+        let Some(target) = request::parse_path(parts.uri.path()) else {
+            return response::not_served();
+        };
+        let Some(rt) = self
+            .registry
+            .lookup(&target.group, &target.version, &target.plural)
+        else {
+            return response::not_served();
+        };
+        if target.namespace.is_some() && !rt.namespaced {
+            return response::not_served();
+        }
+        if target.subresource.is_some() {
+            return response::not_served();
+        }
+        let query = request::parse_query(parts.uri.query());
+        // Dry runs must not persist; refusing them beats silently writing.
+        if query.contains_key("dryRun") {
+            return response::bad_request("dryRun is not supported by the simulator");
+        }
+        let body = match body.collect().await {
+            Ok(collected) => collected.to_bytes(),
+            Err(err) => return response::bad_request(&format!("unreadable body: {err}")),
+        };
+
+        let namespace = target.namespace.as_deref();
+        let addressed = target
+            .name
+            .as_deref()
+            .map(|name| Addressed { namespace, name });
+        // A single namespaced object is only reachable through its namespace.
+        if addressed.is_some() && rt.namespaced && namespace.is_none() {
+            return response::not_served();
+        }
+        let cluster = &self.cluster;
+        match (&parts.method, addressed) {
+            (&Method::GET, Some(at)) => handlers::get(cluster, rt, &at),
+            (&Method::GET, None) if query.get("watch").is_some_and(|w| w == "true" || w == "1") => {
+                response::method_not_allowed()
+            }
+            (&Method::GET, None) => handlers::list(cluster, rt, namespace),
+            (&Method::POST, None) if !rt.namespaced || namespace.is_some() => {
+                handlers::create(cluster, rt, namespace, &body)
+            }
+            (&Method::PUT, Some(at)) => handlers::replace(cluster, rt, &at, &body),
+            (&Method::DELETE, Some(at)) => handlers::delete(cluster, rt, &at),
+            _ => response::method_not_allowed(),
+        }
+    }
+}
+
+impl Service<Request<kube::client::Body>> for ApiServer {
+    type Response = Response<ResponseBody>;
+    type Error = Infallible;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request<kube::client::Body>) -> Self::Future {
+        let server = self.clone();
+        Box::pin(async move { Ok(server.handle(request).await) })
+    }
+}

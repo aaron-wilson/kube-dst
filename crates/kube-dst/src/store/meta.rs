@@ -16,11 +16,11 @@ pub(crate) fn get<'a>(obj: &'a Value, field: &str) -> Option<&'a str> {
 pub(crate) fn metadata_mut(obj: &mut Value) -> Result<&mut Map<String, Value>, StoreError> {
     let root = obj
         .as_object_mut()
-        .ok_or_else(|| StoreError::Invalid("object must be a JSON object".into()))?;
+        .ok_or_else(|| StoreError::BadRequest("object must be a JSON object".into()))?;
     root.entry("metadata")
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
-        .ok_or_else(|| StoreError::Invalid("metadata must be a JSON object".into()))
+        .ok_or_else(|| StoreError::BadRequest("metadata must be a JSON object".into()))
 }
 
 /// Sets `metadata.<field>` to a string value.
@@ -49,7 +49,7 @@ pub(crate) fn resource_version(obj: &Value) -> Result<Option<u64>, StoreError> {
     get(obj, "resourceVersion")
         .map(|rv| {
             rv.parse::<u64>()
-                .map_err(|_| StoreError::Invalid(format!("malformed resourceVersion {rv:?}")))
+                .map_err(|_| StoreError::BadRequest(format!("malformed resourceVersion {rv:?}")))
         })
         .transpose()
 }

@@ -8,14 +8,14 @@ use super::{Gvk, StoreError, meta};
 pub(crate) fn stamp_type(obj: &mut Value, gvk: &Gvk) -> Result<(), StoreError> {
     let root = obj
         .as_object_mut()
-        .ok_or_else(|| StoreError::Invalid("object must be a JSON object".into()))?;
+        .ok_or_else(|| StoreError::BadRequest("object must be a JSON object".into()))?;
     for (field, expected) in [
         ("apiVersion", gvk.api_version()),
         ("kind", gvk.kind.clone()),
     ] {
         match root.get(field).and_then(Value::as_str) {
             Some(sent) if sent != expected => {
-                return Err(StoreError::Invalid(format!(
+                return Err(StoreError::BadRequest(format!(
                     "{field} {sent:?} does not match {expected:?}"
                 )));
             }
@@ -30,7 +30,7 @@ pub(crate) fn stamp_type(obj: &mut Value, gvk: &Gvk) -> Result<(), StoreError> {
 /// Rejects a body whose namespace differs from the request's.
 pub(crate) fn check_namespace(obj: &Value, namespace: Option<&str>) -> Result<(), StoreError> {
     match (meta::get(obj, "namespace"), namespace) {
-        (Some(sent), Some(ns)) if sent != ns => Err(StoreError::Invalid(format!(
+        (Some(sent), Some(ns)) if sent != ns => Err(StoreError::BadRequest(format!(
             "the namespace of the object ({sent}) does not match the namespace on the request ({ns})"
         ))),
         _ => Ok(()),

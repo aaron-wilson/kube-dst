@@ -7,4 +7,9 @@
 
 #![warn(missing_docs)]
 
+pub mod api;
+pub mod cluster;
 pub mod store;
+
+pub use api::{ApiServer, Registry};
+pub use cluster::Cluster;

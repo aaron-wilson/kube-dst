@@ -11,10 +11,20 @@ license = "MIT OR Apache-2.0"
 # Exact pins: the simulator's determinism depends on dependency behavior,
 # so upgrades are deliberate and reviewed rather than picked up by resolution.
 [workspace.dependencies]
+bytes = "=1.12.1"
+futures = "=0.3.34"
+http = "=1.5.0"
+http-body-util = "=0.1.5"
+k8s-openapi = { version = "=0.29.0", features = ["latest"] }
+kube = { version = "=5.3.0", default-features = false, features = ["client"] }
 rand_chacha = "=0.9.0"
 rand_core = "=0.9.5"
+schemars = "=1.2.3"
+serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"
 thiserror = "=2.0.20"
+tokio = { version = "=1.53.1", features = ["rt", "sync", "time", "macros", "test-util"] }
+tower = "=0.5.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

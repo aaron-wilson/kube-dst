@@ -18,7 +18,10 @@ pub enum StoreError {
         /// Human-readable explanation, as the API server would report it.
         reason: String,
     },
-    /// The request body is malformed or inconsistent with the request (HTTP 400/422).
+    /// The body is malformed or contradicts the request URL (HTTP 400, reason `BadRequest`).
+    #[error("bad request: {0}")]
+    BadRequest(String),
+    /// The body is well-formed but not an acceptable object (HTTP 422, reason `Invalid`).
     #[error("invalid object: {0}")]
     Invalid(String),
 }

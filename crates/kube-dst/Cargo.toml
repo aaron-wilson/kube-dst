@@ -9,12 +9,23 @@ keywords = ["kubernetes", "testing", "simulation", "deterministic", "kube"]
 categories = ["development-tools::testing"]
 
 [dependencies]
+bytes.workspace = true
+futures.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+kube.workspace = true
+rand_chacha.workspace = true
 rand_core.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tower.workspace = true
 
 [dev-dependencies]
-rand_chacha.workspace = true
+k8s-openapi.workspace = true
+kube = { workspace = true, features = ["runtime", "derive"] }
+schemars.workspace = true
+serde.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

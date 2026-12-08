@@ -123,16 +123,16 @@ fn create_rejections() {
             "ns mismatch",
             json!({ "metadata": { "name": "x", "namespace": "other" } }),
             Some("ns"),
-            |e| matches!(e, StoreError::Invalid(_)),
+            |e| matches!(e, StoreError::BadRequest(_)),
         ),
         (
             "kind mismatch",
             json!({ "kind": "Secret", "metadata": { "name": "x" } }),
             Some("ns"),
-            |e| matches!(e, StoreError::Invalid(_)),
+            |e| matches!(e, StoreError::BadRequest(_)),
         ),
         ("not an object", json!([1, 2]), Some("ns"), |e| {
-            matches!(e, StoreError::Invalid(_))
+            matches!(e, StoreError::BadRequest(_))
         }),
     ];
     for (label, body, ns, expected) in cases {
@@ -233,7 +233,7 @@ fn replace_rejections() {
             matches!(e, StoreError::NotFound(_))
         }),
         ("name mismatch", key("a"), named("other"), |e| {
-            matches!(e, StoreError::Invalid(_))
+            matches!(e, StoreError::BadRequest(_))
         }),
         (
             "uid mismatch",
@@ -245,13 +245,13 @@ fn replace_rejections() {
             "malformed rv",
             key("a"),
             json!({ "metadata": { "name": "a", "resourceVersion": "abc" } }),
-            |e| matches!(e, StoreError::Invalid(_)),
+            |e| matches!(e, StoreError::BadRequest(_)),
         ),
         (
             "ns mismatch",
             key("a"),
             json!({ "metadata": { "name": "a", "namespace": "other" } }),
-            |e| matches!(e, StoreError::Invalid(_)),
+            |e| matches!(e, StoreError::BadRequest(_)),
         ),
     ];
     for (label, k, body, expected) in cases {

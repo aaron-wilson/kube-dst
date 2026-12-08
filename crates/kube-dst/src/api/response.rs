@@ -1,0 +1,108 @@
+//! Building HTTP responses: JSON bodies and Kubernetes `Status` errors.
+
+use std::convert::Infallible;
+
+use bytes::Bytes;
+use http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use serde_json::{Value, json};
+
+use super::registry::ResourceType;
+use crate::store::StoreError;
+
+/// Body type of every simulated API response, streaming or not.
+pub type ResponseBody = BoxBody<Bytes, Infallible>;
+
+/// A JSON response with the given status code.
+pub(crate) fn json(code: StatusCode, value: &Value) -> Response<ResponseBody> {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    let mut response = Response::new(Full::new(Bytes::from(bytes)).boxed());
+    *response.status_mut() = code;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+/// A `Status` failure body, as the API server returns for every error.
+pub(crate) fn status(
+    code: StatusCode,
+    reason: &str,
+    message: &str,
+    details: Option<Value>,
+) -> Response<ResponseBody> {
+    let mut body = json!({
+        "kind": "Status",
+        "apiVersion": "v1",
+        "metadata": {},
+        "status": "Failure",
+        "message": message,
+        "reason": reason,
+        "code": code.as_u16(),
+    });
+    if let (Some(details), Some(map)) = (details, body.as_object_mut()) {
+        map.insert("details".into(), details);
+    }
+    json(code, &body)
+}
+
+/// 404 for a path the server does not serve at all.
+pub(crate) fn not_served() -> Response<ResponseBody> {
+    status(
+        StatusCode::NOT_FOUND,
+        "NotFound",
+        "the server could not find the requested resource",
+        None,
+    )
+}
+
+/// 400 for a request the server understands but rejects outright.
+pub(crate) fn bad_request(message: &str) -> Response<ResponseBody> {
+    status(StatusCode::BAD_REQUEST, "BadRequest", message, None)
+}
+
+/// 405 for a verb the resource does not support.
+pub(crate) fn method_not_allowed() -> Response<ResponseBody> {
+    status(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "MethodNotAllowed",
+        "the server does not allow this method on the requested resource",
+        None,
+    )
+}
+
+/// Maps a store rejection to the status the API server would send.
+pub(crate) fn store_error(rt: &ResourceType, err: &StoreError) -> Response<ResponseBody> {
+    let resource = rt.qualified_name();
+    let details = |name: &str| json!({ "name": name, "group": rt.gvk.group, "kind": rt.plural });
+    match err {
+        StoreError::NotFound(key) => status(
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            &format!("{resource} \"{}\" not found", key.name),
+            Some(details(&key.name)),
+        ),
+        StoreError::AlreadyExists(key) => status(
+            StatusCode::CONFLICT,
+            "AlreadyExists",
+            &format!("{resource} \"{}\" already exists", key.name),
+            Some(details(&key.name)),
+        ),
+        StoreError::Conflict { key, reason } => status(
+            StatusCode::CONFLICT,
+            "Conflict",
+            &format!(
+                "Operation cannot be fulfilled on {resource} \"{}\": {reason}",
+                key.name
+            ),
+            Some(details(&key.name)),
+        ),
+        StoreError::BadRequest(message) => bad_request(message),
+        StoreError::Invalid(message) => status(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid",
+            &format!("{resource} is invalid: {message}"),
+            None,
+        ),
+    }
+}
