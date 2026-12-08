@@ -6,3 +6,5 @@
 //! failure replays exactly from its seed.
 
 #![warn(missing_docs)]
+
+pub mod store;
