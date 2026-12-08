@@ -1,0 +1,13 @@
+[package]
+name = "backup-operator"
+description = "Example operator exercised by kube-dst"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

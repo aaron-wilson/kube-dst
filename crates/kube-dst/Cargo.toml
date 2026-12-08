@@ -1,0 +1,14 @@
+[package]
+name = "kube-dst"
+description = "Deterministic simulation testing for kube-rs controllers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords = ["kubernetes", "testing", "simulation", "deterministic", "kube"]
+categories = ["development-tools::testing"]
+
+[dependencies]
+
+[lints]
+workspace = true

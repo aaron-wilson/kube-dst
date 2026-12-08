@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/kube-dst", "examples/backup-operator"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+# Exact pins: the simulator's determinism depends on dependency behavior,
+# so upgrades are deliberate and reviewed rather than picked up by resolution.
+[workspace.dependencies]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+as_conversions = "deny"
+dbg_macro = "deny"
