@@ -287,3 +287,33 @@ fn delete_removes_and_bumps_version() {
     );
     assert_eq!(store.resource_version(), 2);
 }
+
+#[test]
+fn every_change_is_logged_in_order() {
+    use super::EventKind::{Added, Deleted, Modified};
+    let mut store = Store::new();
+    let mut r = rng();
+    let a = store.create(&cm(), Some("ns"), named("a"), &mut r).unwrap();
+    store.create(&node(), None, named("n"), &mut r).unwrap();
+    store.replace(&key("a"), a.clone()).unwrap(); // no-op: not logged
+    let mut changed = a;
+    changed["data"]["k"] = json!("v2");
+    store.replace(&key("a"), changed).unwrap();
+    store.delete(&key("a")).unwrap();
+
+    let log: Vec<_> = store
+        .events_since(0, &cm(), None)
+        .map(|e| (e.resource_version, e.kind, rv(&e.object).to_owned()))
+        .collect();
+    assert_eq!(
+        log,
+        [
+            (1, Added, "1".into()),
+            (3, Modified, "3".into()),
+            (4, Deleted, "4".into())
+        ]
+    );
+    assert_eq!(store.events_since(3, &cm(), None).count(), 1);
+    assert_eq!(store.events_since(0, &cm(), Some("other")).count(), 0);
+    assert_eq!(store.events_since(0, &node(), None).count(), 1);
+}

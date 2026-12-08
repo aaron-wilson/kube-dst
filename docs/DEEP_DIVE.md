@@ -67,6 +67,33 @@ The request path is short and boring on purpose:
    `400 BadRequest`, `422 Invalid` — so client-side error handling such as
    "retry on conflict" or "ignore already-exists" is exercised for real.
 
+### Watch: replaying a log, then following it
+
+Controllers do not poll; they list once and then watch. A watch is a long-lived
+`GET ...?watch=true&resourceVersion=N` whose response body never ends on its
+own: it is a stream of newline-delimited JSON `WatchEvent`s
+(`{"type":"ADDED","object":{...}}`), which kube-client reads line by line.
+
+The simulator makes this cheap by keeping an append-only **event log** next to
+the store: every committed create, real change, and delete is recorded with the
+`resourceVersion` it produced and the object as it stood right after. A watch
+then has two phases:
+
+1. **Replay.** Send every logged change after `N` for the watched kind and
+   namespace. Without a version (or `0`), send the current objects as synthetic
+   `ADDED` events instead, as a real server does.
+2. **Follow.** Park until the store's version advances, then send the new log
+   entries. Each store write publishes the new version on a tokio `watch`
+   channel; a watch marks the version seen *before* reading the log, so a write
+   that lands between the read and the wait still wakes it.
+
+The stream ends when `timeoutSeconds` elapses — in tokio time, so under a paused
+clock a 290-second watch "lasts" 290 virtual seconds and costs nothing. kube's
+`watcher` then re-watches from the last version it saw, exactly as against a real
+cluster. Streaming lists (`sendInitialEvents=true`) are supported: the initial
+`ADDED` events are followed by the bookmark annotated
+`k8s.io/initial-events-end` that tells the client its cache is complete.
+
 ### One semantics spec, many servers
 
 API-server behavior is checked by a conformance spec: plain async functions that
@@ -85,6 +112,10 @@ A failure is only useful if it replays. The rules that make that true:
 - **Seeded randomness only.** Every server-side random choice (`generateName`
   suffixes, `uid`s) draws from a ChaCha8 RNG seeded from the run's seed. No OS
   randomness, no wall-clock time.
+- **Virtual time.** Watch timeouts run on tokio's clock, never the wall clock,
+  so a paused runtime advances them instantly and identically every run. When a
+  client sends no `timeoutSeconds`, the simulator uses a fixed 30 minutes where a
+  real server would pick a random duration.
 - **Same seed, same names.** Two clusters built from the same seed hand out the
   same generated names in the same order, which is what lets a trace from one run
   line up with its replay.
@@ -104,9 +135,15 @@ yet.
 | Namespace / name mismatch between URL and body | ✓ | `400 BadRequest`. |
 | Unregistered resource types | ✓ | `404 NotFound`. |
 | `dryRun` | refused | `400 BadRequest` rather than a write that would wrongly persist. |
+| Label and field selectors | refused | `400 BadRequest` rather than returning objects the caller excluded. |
 | `creationTimestamp` | ✗ | Not set yet. |
 | Multiple stored versions per kind | ✗ | One version per kind; no conversion. |
-| Watch, patch, `/status`, selectors | ✗ | Not served yet: `405 MethodNotAllowed` or `404 NotFound`. |
+| Watch from a version, or from current state | ✓ | Replayed from the event log, then followed live; ends at `timeoutSeconds`. |
+| Streaming lists (`sendInitialEvents`) | ✓ | Initial `ADDED` events, then the initial-events-end bookmark. |
+| Periodic watch bookmarks | ✗ | Not sent; clients resume from the last event's version instead. |
+| `410 Gone` / event-log compaction | ✗ | The log is never compacted, so old versions always replay. |
+| List pagination (`limit`, `continue`) | ✗ | `limit` is ignored; every list returns all matches in one page. |
+| Patch, `/status` | ✗ | Not served yet: `405 MethodNotAllowed` and `404 NotFound`. |
 | Admission webhooks, RBAC, schema validation | ✗ | Out of scope. |
 
 ## Traps
@@ -119,5 +156,5 @@ yet.
   one version feature enabled across the whole build. A library that enables one
   collides with the application's choice; enable it only in dev-dependencies.
 - **Refuse what you do not simulate.** Silently accepting a request the simulator
-  does not model (a dry run, a patch type) produces a test that passes for the
+  does not model (a dry run, a label selector, a patch type) produces a test that passes for the
   wrong reason. A clear error is a better simulator than a plausible lie.

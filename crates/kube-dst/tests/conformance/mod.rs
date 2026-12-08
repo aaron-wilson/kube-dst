@@ -9,8 +9,9 @@
 
 pub mod widget;
 
+use futures::{StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace};
-use kube::api::{DeleteParams, ListParams, ObjectMeta, PostParams};
+use kube::api::{DeleteParams, ListParams, ObjectMeta, PostParams, WatchEvent, WatchParams};
 use kube::{Api, Client};
 use std::collections::BTreeMap;
 
@@ -124,5 +125,64 @@ pub async fn cluster_scoped_round_trip(client: Client, name: &str) {
             .items
             .iter()
             .any(|n| n.metadata.name.as_deref() == Some(name))
+    );
+}
+
+/// A watch from a list's resourceVersion delivers later changes in order, with
+/// each event carrying the version it produced.
+pub async fn watch_delivers_changes_in_order(client: Client, ns: &str) {
+    let api: Api<ConfigMap> = Api::namespaced(client, ns);
+    let pp = PostParams::default();
+    api.create(&pp, &config_map("before", "x")).await.unwrap();
+    let start = api
+        .list(&ListParams::default())
+        .await
+        .unwrap()
+        .metadata
+        .resource_version
+        .unwrap();
+
+    let mut stream = api
+        .watch(&WatchParams::default(), &start)
+        .await
+        .unwrap()
+        .boxed();
+    let created = api.create(&pp, &config_map("w", "1")).await.unwrap();
+    let mut update = created.clone();
+    update.data = Some(BTreeMap::from([("key".to_owned(), "2".to_owned())]));
+    api.replace("w", &pp, &update).await.unwrap();
+    api.delete("w", &DeleteParams::default()).await.unwrap();
+
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        match stream.try_next().await.unwrap() {
+            Some(WatchEvent::Added(cm)) => seen.push(("ADDED", cm)),
+            Some(WatchEvent::Modified(cm)) => seen.push(("MODIFIED", cm)),
+            Some(WatchEvent::Deleted(cm)) => seen.push(("DELETED", cm)),
+            Some(WatchEvent::Bookmark(_)) => {}
+            Some(WatchEvent::Error(status)) => panic!("watch error: {status:?}"),
+            None => panic!("watch ended early"),
+        }
+    }
+    let kinds: Vec<_> = seen.iter().map(|(k, _)| *k).collect();
+    assert_eq!(kinds, ["ADDED", "MODIFIED", "DELETED"]);
+    assert!(
+        seen.iter()
+            .all(|(_, cm)| cm.metadata.name.as_deref() == Some("w"))
+    );
+    let versions: Vec<u64> = seen
+        .iter()
+        .map(|(_, cm)| {
+            cm.metadata
+                .resource_version
+                .as_deref()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    assert!(
+        versions.windows(2).all(|w| w[0] < w[1]),
+        "versions increase: {versions:?}"
     );
 }

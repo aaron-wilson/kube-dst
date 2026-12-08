@@ -37,6 +37,11 @@ async fn cluster_scoped_round_trip() {
 }
 
 #[tokio::test]
+async fn watch_delivers_changes_in_order() {
+    conformance::watch_delivers_changes_in_order(client(), "default").await;
+}
+
+#[tokio::test]
 async fn unregistered_kind_is_not_served() {
     use k8s_openapi::api::core::v1::Secret;
     let api: kube::Api<Secret> = kube::Api::namespaced(client(), "default");
@@ -63,4 +68,12 @@ async fn dry_run_is_refused_rather_than_persisted() {
     assert_eq!(code, 400);
     let (code, _) = conformance::api_error(api.get("d").await);
     assert_eq!(code, 404);
+}
+
+#[tokio::test]
+async fn selectors_are_refused_rather_than_ignored() {
+    use kube::api::ListParams;
+    let api: kube::Api<ConfigMap> = kube::Api::namespaced(client(), "default");
+    let (code, _) = conformance::api_error(api.list(&ListParams::default().labels("app=x")).await);
+    assert_eq!(code, 400);
 }

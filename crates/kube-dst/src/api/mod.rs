@@ -5,6 +5,7 @@ mod handlers;
 mod registry;
 mod request;
 mod response;
+mod watch;
 
 pub use registry::{Registry, ResourceType, ScopeKind};
 pub use response::ResponseBody;
@@ -66,6 +67,14 @@ impl ApiServer {
         if query.contains_key("dryRun") {
             return response::bad_request("dryRun is not supported by the simulator");
         }
+        // Ignoring a selector would hand back objects the caller excluded.
+        for selector in ["labelSelector", "fieldSelector"] {
+            if query.get(selector).is_some_and(|v| !v.is_empty()) {
+                return response::bad_request(&format!(
+                    "{selector} is not supported by the simulator yet"
+                ));
+            }
+        }
         let body = match body.collect().await {
             Ok(collected) => collected.to_bytes(),
             Err(err) => return response::bad_request(&format!("unreadable body: {err}")),
@@ -84,7 +93,7 @@ impl ApiServer {
         match (&parts.method, addressed) {
             (&Method::GET, Some(at)) => handlers::get(cluster, rt, &at),
             (&Method::GET, None) if query.get("watch").is_some_and(|w| w == "true" || w == "1") => {
-                response::method_not_allowed()
+                watch::watch(cluster, rt, namespace, &query)
             }
             (&Method::GET, None) => handlers::list(cluster, rt, namespace),
             (&Method::POST, None) if !rt.namespaced || namespace.is_some() => {

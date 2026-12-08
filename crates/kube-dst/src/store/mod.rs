@@ -5,6 +5,7 @@
 //! the same way. Keys are ordered, so iteration and listing are deterministic.
 
 mod error;
+mod events;
 mod key;
 mod meta;
 mod names;
@@ -13,10 +14,12 @@ mod tests;
 mod validate;
 
 pub use error::StoreError;
+pub use events::{EventKind, StoreEvent};
 pub use key::{Gvk, ObjectKey};
 
 use std::collections::BTreeMap;
 
+use events::EventLog;
 use rand_core::RngCore;
 use serde_json::Value;
 use validate::{check_namespace, stamp_type};
@@ -42,6 +45,7 @@ pub struct ObjectList {
 pub struct Store {
     objects: BTreeMap<ObjectKey, Value>,
     resource_version: u64,
+    events: EventLog,
 }
 
 impl Store {
@@ -75,7 +79,7 @@ impl Store {
         meta::set(&mut obj, "name", &key.name)?;
         meta::set_or_remove(&mut obj, "namespace", namespace)?;
         meta::set(&mut obj, "uid", &names::uid(rng))?;
-        Ok(self.commit(key, obj))
+        Ok(self.commit(EventKind::Added, key, obj))
     }
 
     /// Returns the stored object.
@@ -135,23 +139,17 @@ impl Store {
         if obj == existing {
             return Ok(existing);
         }
-        Ok(self.commit(key.clone(), obj))
+        Ok(self.commit(EventKind::Modified, key.clone(), obj))
     }
 
     /// Deletes an object, returning its final state stamped with the
     /// resourceVersion of the deletion.
     pub fn delete(&mut self, key: &ObjectKey) -> Result<Value, StoreError> {
-        let mut obj = self
+        let obj = self
             .objects
             .remove(key)
             .ok_or_else(|| StoreError::NotFound(Box::new(key.clone())))?;
-        self.resource_version += 1;
-        meta::set(
-            &mut obj,
-            "resourceVersion",
-            &self.resource_version.to_string(),
-        )?;
-        Ok(obj)
+        Ok(self.record(EventKind::Deleted, key.clone(), obj))
     }
 
     fn choose_key(
@@ -184,7 +182,24 @@ impl Store {
         )))
     }
 
-    fn commit(&mut self, key: ObjectKey, mut obj: Value) -> Value {
+    /// Changes after `resource_version` to objects of `gvk`, oldest first.
+    pub fn events_since<'a>(
+        &'a self,
+        resource_version: u64,
+        gvk: &'a Gvk,
+        namespace: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a StoreEvent> + 'a {
+        self.events.since(resource_version, gvk, namespace)
+    }
+
+    fn commit(&mut self, kind: EventKind, key: ObjectKey, obj: Value) -> Value {
+        let obj = self.record(kind, key.clone(), obj);
+        self.objects.insert(key, obj.clone());
+        obj
+    }
+
+    /// Assigns the next resourceVersion to `obj` and logs the change.
+    fn record(&mut self, kind: EventKind, key: ObjectKey, mut obj: Value) -> Value {
         self.resource_version += 1;
         if let Ok(md) = meta::metadata_mut(&mut obj) {
             md.insert(
@@ -192,7 +207,12 @@ impl Store {
                 Value::String(self.resource_version.to_string()),
             );
         }
-        self.objects.insert(key, obj.clone());
+        self.events.push(StoreEvent {
+            resource_version: self.resource_version,
+            kind,
+            key,
+            object: obj.clone(),
+        });
         obj
     }
 }

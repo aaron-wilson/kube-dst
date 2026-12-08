@@ -4,19 +4,19 @@ use std::convert::Infallible;
 
 use bytes::Bytes;
 use http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use serde_json::{Value, json};
 
 use super::registry::ResourceType;
 use crate::store::StoreError;
 
 /// Body type of every simulated API response, streaming or not.
-pub type ResponseBody = BoxBody<Bytes, Infallible>;
+pub type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
 
 /// A JSON response with the given status code.
 pub(crate) fn json(code: StatusCode, value: &Value) -> Response<ResponseBody> {
     let bytes = serde_json::to_vec(value).unwrap_or_default();
-    let mut response = Response::new(Full::new(Bytes::from(bytes)).boxed());
+    let mut response = Response::new(Full::new(Bytes::from(bytes)).boxed_unsync());
     *response.status_mut() = code;
     response
         .headers_mut()
