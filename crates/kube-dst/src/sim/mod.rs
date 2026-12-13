@@ -13,6 +13,7 @@ use kube::core::{CustomResourceExt, Resource};
 
 use crate::actors::Actor;
 use crate::api::{Registry, ScopeKind};
+use crate::faults::Faults;
 use crate::invariants::Check;
 use crate::world::World;
 
@@ -30,6 +31,7 @@ impl Sim {
             controllers: Vec::new(),
             actors: Vec::new(),
             always: Vec::new(),
+            faults: Faults::default(),
             seed: 0,
             duration: Duration::from_secs(60),
             namespace: "default".to_owned(),
@@ -45,6 +47,7 @@ pub struct SimBuilder {
     pub(crate) controllers: Vec<(String, Factory)>,
     pub(crate) actors: Vec<Arc<dyn Actor>>,
     pub(crate) always: Vec<(String, Check)>,
+    pub(crate) faults: Faults,
     pub(crate) seed: u64,
     pub(crate) duration: Duration,
     pub(crate) namespace: String,
@@ -119,6 +122,13 @@ impl SimBuilder {
         check: impl Fn(&World<'_>) -> bool + Send + Sync + 'static,
     ) -> Self {
         self.always.push((name.to_owned(), Arc::new(check)));
+        self
+    }
+
+    /// What goes wrong between controllers and the API server. Defaults to a
+    /// little latency and nothing else. Actors are never affected.
+    pub fn faults(mut self, faults: Faults) -> Self {
+        self.faults = faults;
         self
     }
 

@@ -166,6 +166,28 @@ A failure is only useful if it replays. The rules that make that true:
   same generated names in the same order, which is what lets a trace from one run
   line up with its replay.
 
+## Fault model
+
+Faults sit between the router and the store, and only on the path from a
+controller's client. Actors and invariants reach ground truth directly, so the
+simulated user never suffers the faults aimed at the code under test. Fault
+decisions come from their own seeded stream, separate from the one that picks
+generated names and uids: turning a fault on does not reshuffle anything else.
+Every decision is written to the trace next to the request it hit.
+
+| Fault | What happens | Real-world cause it models |
+|---|---|---|
+| Latency | each request waits a uniformly drawn virtual time | network, API server load |
+| Injected `409 Conflict` | a write is rejected without being tried | another client updated the object first |
+| Injected `429 TooManyRequests` | a write is rejected without being tried | API priority and fairness throttling |
+| Injected `500 InternalError` | a write is rejected without being tried | etcd or API server trouble |
+
+Injected errors never apply the write: they model a request the server turned
+away, not one whose answer was lost. With conflicts at 10%, throttling at 5% and
+server errors at 5%, the example operator retried through every injected error
+on seeds 0–19 and each Backup still got exactly one Job. These faults alone do
+not expose its planted duplicate-Job bug, which needs a stale view to trigger.
+
 ## Fidelity matrix
 
 Where the simulator deliberately matches a real API server, and where it does not

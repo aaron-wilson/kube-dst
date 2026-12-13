@@ -1,0 +1,201 @@
+//! What can go wrong between a controller and the API server, and how often.
+
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use rand_chacha::ChaCha8Rng;
+use rand_core::{RngCore, SeedableRng};
+
+/// Fault rates for one simulated world. Every rate is a probability per
+/// request between 0 and 1; out-of-range values are clamped. The default
+/// injects nothing but a little latency.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Faults {
+    pub(crate) min_latency: Duration,
+    pub(crate) max_latency: Duration,
+    pub(crate) conflicts: f64,
+    pub(crate) throttling: f64,
+    pub(crate) server_errors: f64,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self {
+            min_latency: Duration::from_millis(1),
+            max_latency: Duration::from_millis(10),
+            conflicts: 0.0,
+            throttling: 0.0,
+            server_errors: 0.0,
+        }
+    }
+}
+
+fn clamp(rate: f64) -> f64 {
+    if rate.is_nan() {
+        0.0
+    } else {
+        rate.clamp(0.0, 1.0)
+    }
+}
+
+impl Faults {
+    /// No latency and no injected errors.
+    pub fn none() -> Self {
+        Self {
+            min_latency: Duration::ZERO,
+            max_latency: Duration::ZERO,
+            ..Self::default()
+        }
+    }
+
+    /// Each request waits a uniformly drawn virtual time in `min..=max`.
+    pub fn latency(mut self, min: Duration, max: Duration) -> Self {
+        self.min_latency = min.min(max);
+        self.max_latency = max.max(min);
+        self
+    }
+
+    /// Writes rejected with `409 Conflict` as if another client got there first.
+    pub fn conflicts(mut self, rate: f64) -> Self {
+        self.conflicts = clamp(rate);
+        self
+    }
+
+    /// Writes rejected with `429 TooManyRequests`, as under API priority and
+    /// fairness throttling.
+    pub fn throttling(mut self, rate: f64) -> Self {
+        self.throttling = clamp(rate);
+        self
+    }
+
+    /// Writes rejected with `500 InternalError`.
+    pub fn server_errors(mut self, rate: f64) -> Self {
+        self.server_errors = clamp(rate);
+        self
+    }
+}
+
+/// An error injected in place of a write that would otherwise have been tried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Injected {
+    Conflict,
+    Throttled,
+    ServerError,
+}
+
+/// The fault decisions of one run, drawn from their own seeded stream so that
+/// turning faults on does not change any other random choice.
+#[derive(Debug)]
+pub(crate) struct FaultLayer {
+    faults: Faults,
+    rng: Mutex<ChaCha8Rng>,
+}
+
+/// Separates the fault stream from the cluster's, which uses the bare seed.
+const FAULT_STREAM: u64 = 0xFA_17_5E_ED;
+
+impl FaultLayer {
+    pub(crate) fn new(faults: Faults, seed: u64) -> Self {
+        Self {
+            faults,
+            rng: Mutex::new(ChaCha8Rng::seed_from_u64(seed ^ FAULT_STREAM)),
+        }
+    }
+
+    fn chance(&self, rate: f64) -> bool {
+        if rate <= 0.0 {
+            return false;
+        }
+        let draw = self
+            .rng
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_u32();
+        f64::from(draw) / 4_294_967_296.0 < rate
+    }
+
+    /// The latency for one request.
+    pub(crate) fn latency(&self) -> Duration {
+        let (min, max) = (self.faults.min_latency, self.faults.max_latency);
+        let span = u64::try_from((max - min).as_micros()).unwrap_or(u64::MAX);
+        if span == 0 {
+            return min;
+        }
+        let draw = self
+            .rng
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_u64();
+        min + Duration::from_micros(draw % (span + 1))
+    }
+
+    /// Whether a write is rejected instead of being tried, and how.
+    pub(crate) fn injected(&self) -> Option<Injected> {
+        let f = &self.faults;
+        [
+            (f.conflicts, Injected::Conflict),
+            (f.throttling, Injected::Throttled),
+            (f.server_errors, Injected::ServerError),
+        ]
+        .into_iter()
+        .find(|(rate, _)| self.chance(*rate))
+        .map(|(_, injected)| injected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{FaultLayer, Faults, Injected};
+
+    #[test]
+    fn rates_are_clamped_and_none_injects_nothing() {
+        let faults = Faults::none()
+            .conflicts(7.0)
+            .throttling(-1.0)
+            .server_errors(f64::NAN);
+        assert_eq!(
+            (faults.conflicts, faults.throttling, faults.server_errors),
+            (1.0, 0.0, 0.0)
+        );
+        let quiet = FaultLayer::new(Faults::none(), 1);
+        assert!((0..1000).all(|_| quiet.injected().is_none()));
+        assert_eq!(quiet.latency(), Duration::ZERO);
+    }
+
+    #[test]
+    fn decisions_follow_the_seed_and_the_rates() {
+        let faults = Faults::default().conflicts(0.2).server_errors(0.1);
+        let draws = |seed| {
+            let layer = FaultLayer::new(faults.clone(), seed);
+            (0..2000).map(|_| layer.injected()).collect::<Vec<_>>()
+        };
+        assert_eq!(draws(3), draws(3));
+        assert_ne!(draws(3), draws(4));
+        let seen = draws(3);
+        let conflicts = seen
+            .iter()
+            .filter(|d| **d == Some(Injected::Conflict))
+            .count();
+        let errors = seen
+            .iter()
+            .filter(|d| **d == Some(Injected::ServerError))
+            .count();
+        assert!((300..500).contains(&conflicts), "{conflicts}");
+        assert!((100..260).contains(&errors), "{errors}");
+        assert!(!seen.contains(&Some(Injected::Throttled)));
+    }
+
+    #[test]
+    fn latency_stays_in_range() {
+        let layer = FaultLayer::new(
+            Faults::default().latency(Duration::from_millis(5), Duration::from_millis(9)),
+            2,
+        );
+        for _ in 0..500 {
+            let wait = layer.latency();
+            assert!(wait >= Duration::from_millis(5) && wait <= Duration::from_millis(9));
+        }
+    }
+}

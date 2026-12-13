@@ -9,6 +9,7 @@ use super::{Failure, Report, SimBuilder};
 use crate::actors::ActorContext;
 use crate::api::ApiServer;
 use crate::cluster::{Cluster, StoreObserver};
+use crate::faults::FaultLayer;
 use crate::invariants::Checker;
 use crate::trace::Trace;
 
@@ -47,7 +48,8 @@ async fn simulate(world: &SimBuilder, seed: u64) -> Result<Report, Failure> {
     cluster.observe(Arc::new(trace.clone()));
     let observer: Arc<dyn StoreObserver> = checker.clone();
     cluster.observe(observer);
-    let server = ApiServer::new(cluster.clone(), world.registry.clone());
+    let faults = Arc::new(FaultLayer::new(world.faults.clone(), seed));
+    let server = ApiServer::new(cluster.clone(), world.registry.clone()).with_faults(faults);
 
     let mut tasks = Vec::new();
     for (name, factory) in &world.controllers {

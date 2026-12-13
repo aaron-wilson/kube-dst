@@ -12,7 +12,7 @@ use std::time::Duration;
 use backup_operator::{Backup, BackupPhase, BackupSpec, FINALIZER, FakeScheduler, owned_by, run};
 use k8s_openapi::api::batch::v1::Job;
 use kube::ResourceExt;
-use kube_dst::{Sim, SimBuilder, World, actors};
+use kube_dst::{Faults, Sim, SimBuilder, World, actors};
 
 fn backup(name: &str) -> Backup {
     let mut backup = Backup::new(
@@ -96,6 +96,37 @@ fn a_deleted_backup_is_unregistered_and_its_job_collected() {
         assert!(world.list::<Job>().is_empty(), "owned Jobs are collected");
     });
     assert!(scheduler.registrations().is_empty());
+}
+
+/// Injected conflicts, throttling and server errors only delay the operator:
+/// it retries, and every Backup still gets exactly one Job and completes.
+#[test]
+fn injected_write_errors_are_retried_through() {
+    let faults = Faults::default()
+        .latency(Duration::from_millis(1), Duration::from_millis(50))
+        .conflicts(0.1)
+        .throttling(0.05)
+        .server_errors(0.05);
+    let mut injected = 0;
+    for seed in 0..20 {
+        let scheduler = Arc::new(FakeScheduler::default());
+        let report = world(&scheduler, &["nightly", "weekly"])
+            .faults(faults.clone())
+            .seed(seed)
+            .run();
+        injected += report
+            .trace
+            .iter()
+            .filter(|l| l.contains("\"fault\""))
+            .count();
+        report.inspect(|world| {
+            for backup in world.list::<Backup>() {
+                let phase = backup.status.as_ref().and_then(|s| s.phase);
+                assert_eq!(phase, Some(BackupPhase::Done), "seed {seed}");
+            }
+        });
+    }
+    assert!(injected > 20, "only {injected} faults injected");
 }
 
 /// A run must replay exactly from its seed. Repeated, because nondeterminism

@@ -8,6 +8,7 @@ use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use serde_json::{Value, json};
 
 use super::registry::ResourceType;
+use crate::faults::Injected;
 use crate::store::StoreError;
 
 /// Body type of every simulated API response, streaming or not.
@@ -112,6 +113,30 @@ pub(crate) fn store_error(rt: &ResourceType, err: &StoreError) -> Response<Respo
             StatusCode::UNPROCESSABLE_ENTITY,
             "Invalid",
             &format!("{resource} is invalid: {message}"),
+            None,
+        ),
+    }
+}
+
+/// The answer a real server gives for each kind of injected failure.
+pub(crate) fn injected(fault: Injected) -> Response<ResponseBody> {
+    match fault {
+        Injected::Conflict => status(
+            StatusCode::CONFLICT,
+            "Conflict",
+            "Operation cannot be fulfilled: the object has been modified; please apply your changes to the latest version and try again",
+            None,
+        ),
+        Injected::Throttled => status(
+            StatusCode::TOO_MANY_REQUESTS,
+            "TooManyRequests",
+            "Too many requests, please try again later.",
+            None,
+        ),
+        Injected::ServerError => status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            "Internal error occurred: injected by the simulator",
             None,
         ),
     }

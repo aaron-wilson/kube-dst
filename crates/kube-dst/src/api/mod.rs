@@ -20,6 +20,7 @@ use http_body_util::BodyExt;
 use tower::Service;
 
 use crate::cluster::Cluster;
+use crate::faults::FaultLayer;
 use crate::selector::Selection;
 use crate::store::PatchTarget;
 use crate::trace::Trace;
@@ -34,6 +35,8 @@ pub struct ApiServer {
     registry: Arc<Registry>,
     /// Where requests are recorded, and the client name recorded with them.
     trace: Option<(Trace, Arc<str>)>,
+    /// Latency and injected errors for this server's clients.
+    faults: Option<Arc<FaultLayer>>,
 }
 
 impl ApiServer {
@@ -48,6 +51,15 @@ impl ApiServer {
             cluster,
             registry: Arc::new(registry),
             trace: None,
+            faults: None,
+        }
+    }
+
+    /// The same server, delaying and failing requests as `faults` decides.
+    pub(crate) fn with_faults(&self, faults: Arc<FaultLayer>) -> Self {
+        Self {
+            faults: Some(faults),
+            ..self.clone()
         }
     }
 
@@ -162,10 +174,22 @@ impl Service<Request<kube::client::Body>> for ApiServer {
             json!({ "client": &**client, "request": format!("{} {target}", request.method()) })
         });
         let trace = server.trace.as_ref().map(|(trace, _)| trace.clone());
+        let is_write = request.method() != Method::GET;
         Box::pin(async move {
-            let response = server.handle(request).await;
+            let mut injected = None;
+            if let Some(faults) = &server.faults {
+                tokio::time::sleep(faults.latency()).await;
+                injected = faults.injected().filter(|_| is_write);
+            }
+            let response = match injected {
+                Some(fault) => response::injected(fault),
+                None => server.handle(request).await,
+            };
             if let (Some(trace), Some(mut line)) = (trace, line) {
                 line["status"] = response.status().as_u16().into();
+                if let Some(fault) = injected {
+                    line["fault"] = format!("{fault:?}").into();
+                }
                 trace.record(line);
             }
             Ok(response)
