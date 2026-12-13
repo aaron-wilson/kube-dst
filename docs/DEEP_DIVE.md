@@ -177,13 +177,16 @@ take any `kube::Client` and assert on observable behavior (create, read, list,
 replace with a stale version, delete, naming, custom resources, cluster-scoped
 kinds). The simulator must pass the same functions a real cluster passes, which
 keeps "the simulator says so" honest. The same checks run against a real API
-server when `KUBE_DST_CONFORMANCE` points at one, each in a fresh namespace;
-they reach it through `kubectl proxy`, so the test client needs no credentials
-or TLS of its own:
+server when asked to, each in a fresh namespace. They are ignored by default
+and need `KUBE_DST_CONFORMANCE` to name a plain-HTTP API endpoint, such as the
+one `kubectl proxy` serves, so the test client needs no credentials or TLS of
+its own. Two scripts provide a throwaway cluster and run the checks: one in a
+local Docker container (k3s, kubectl inside the container), one on a small EC2
+instance reached through an SSH tunnel:
 
 ```sh
-kubectl proxy --port 8001 &
-KUBE_DST_CONFORMANCE=1 cargo test -p kube-dst --test real_cluster
+make conformance-docker    # needs Docker
+make conformance-ec2       # needs the AWS CLI and ssh; removes what it creates
 ```
 
 Any check that fails there marks a difference to fix in the simulator or to add

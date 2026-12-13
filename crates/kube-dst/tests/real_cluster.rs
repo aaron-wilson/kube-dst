@@ -1,10 +1,11 @@
 //! The conformance spec against a real API server, so the simulator's
-//! semantics are checked against the real thing. Runs only when
-//! `KUBE_DST_CONFORMANCE` is set; otherwise every test returns at once.
+//! semantics are checked against the real thing. Opt-in twice over: the tests
+//! are ignored by default, and need `KUBE_DST_CONFORMANCE` to point at a plain
+//! HTTP API endpoint such as `kubectl proxy`'s. `scripts/conformance-docker.sh`
+//! and `scripts/conformance-ec2.sh` provide one and run these.
 //!
 //! ```sh
-//! kubectl proxy --port 8001 &
-//! KUBE_DST_CONFORMANCE=1 cargo test -p kube-dst --test real_cluster
+//! KUBE_DST_CONFORMANCE=1 cargo test -p kube-dst --test real_cluster -- --ignored
 //! ```
 //!
 //! Each test works in its own fresh namespace and deletes it afterwards. The
@@ -24,13 +25,26 @@ use kube::{Api, Client, CustomResourceExt};
 
 use conformance::widget::Widget;
 
-/// A client of the real cluster, or `None` when the checks should skip.
-async fn real_client() -> Option<Client> {
-    let url = kube_dst::conformance_target().unwrap()?;
+/// A client of the real cluster, after checking one answers.
+async fn real_client() -> Client {
+    let url = match kube_dst::conformance_target() {
+        Ok(Some(url)) => url,
+        Ok(None) => panic!(
+            "KUBE_DST_CONFORMANCE is not set: it must name the cluster's plain HTTP \
+             endpoint, for example 1 for kubectl proxy on 127.0.0.1:8001"
+        ),
+        Err(problem) => panic!("{problem}"),
+    };
     let config = kube::Config::new(url.parse().unwrap());
     let client = Client::try_from(config).unwrap();
+    if let Err(error) = client.apiserver_version().await {
+        panic!(
+            "no Kubernetes API answers at {url} ({error}). Start one first, for \
+             example with scripts/conformance-docker.sh up or scripts/conformance-ec2.sh up"
+        );
+    }
     install_widget_crd(&client).await;
-    Some(client)
+    client
 }
 
 async fn install_widget_crd(client: &Client) {
@@ -77,8 +91,9 @@ async fn drop_namespace(client: &Client, name: &str) {
 macro_rules! against_the_cluster {
     ($($check:ident),* $(,)?) => {$(
         #[tokio::test]
+        #[ignore = "needs a real cluster: set KUBE_DST_CONFORMANCE and pass --ignored"]
         async fn $check() {
-            let Some(client) = real_client().await else { return };
+            let client = real_client().await;
             let ns = fresh_namespace(&client, stringify!($check)).await;
             conformance::$check(client.clone(), &ns).await;
             drop_namespace(&client, &ns).await;
@@ -103,10 +118,9 @@ against_the_cluster!(
 );
 
 #[tokio::test]
+#[ignore = "needs a real cluster: set KUBE_DST_CONFORMANCE and pass --ignored"]
 async fn cluster_scoped_round_trip() {
-    let Some(client) = real_client().await else {
-        return;
-    };
+    let client = real_client().await;
     let name = format!("kube-dst-cluster-scoped-{}", std::process::id());
     conformance::cluster_scoped_round_trip(client.clone(), &name).await;
     drop_namespace(&client, &name).await;
