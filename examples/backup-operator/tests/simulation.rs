@@ -187,13 +187,14 @@ fn a_failing_sweep_reports_the_seed_the_replay_command_and_the_trace() {
         .seeds(0..100)
         .try_run()
         .unwrap_err();
-    assert_eq!((failure.seed, failure.position), (0x2, (3, 100)));
+    // Under `KUBE_DST_SEED=0x2` the sweep is that one seed.
+    let replaying = std::env::var_os("KUBE_DST_SEED").is_some();
+    let (n, total) = if replaying { (1, 1) } else { (3, 100) };
+    assert_eq!((failure.seed, failure.position), (0x2, (n, total)));
     let report = failure.to_string();
-    assert!(
-        report.starts_with(
-            "FAIL seed=0x2 (3/100): \"at most one Job per Backup\" violated at step 5"
-        )
-    );
+    let first_line =
+        format!("FAIL seed=0x2 ({n}/{total}): \"at most one Job per Backup\" violated at step 5");
+    assert!(report.starts_with(&first_line), "{report}");
     assert!(report.contains(
         "replay:  KUBE_DST_SEED=0x2 cargo test a_failing_sweep_reports_the_seed_the_replay_command_and_the_trace"
     ));
