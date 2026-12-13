@@ -15,7 +15,7 @@ use kube::api::{DeleteParams, ListParams, ObjectMeta, PostParams, WatchEvent, Wa
 use kube::{Api, Client};
 use std::collections::BTreeMap;
 
-use widget::{Widget, WidgetSpec};
+use widget::{Widget, WidgetSpec, WidgetStatus};
 
 /// HTTP status code and reason of an API error, or a panic if `result` succeeded.
 pub fn api_error<T: std::fmt::Debug>(result: kube::Result<T>) -> (u16, String) {
@@ -103,6 +103,41 @@ pub async fn custom_resource_round_trip(client: Client, ns: &str) {
     assert_eq!(api.get("w1").await.unwrap().spec.size, 3);
     let (code, _) = api_error(api.get("missing").await);
     assert_eq!(code, 404);
+}
+
+/// For a kind with a status subresource, the main endpoint writes everything
+/// but `status` and the status endpoint writes nothing but `status`.
+pub async fn status_subresource_isolates_spec_and_status(client: Client, ns: &str) {
+    let api: Api<Widget> = Api::namespaced(client, ns);
+    let pp = PostParams::default();
+    let mut widget = Widget::new("st", WidgetSpec { size: 1 });
+    widget.status = Some(WidgetStatus { ready: true });
+    let created = api.create(&pp, &widget).await.unwrap();
+    assert_eq!(created.status, None, "create drops status");
+
+    let mut both = created.clone();
+    both.spec.size = 2;
+    both.status = Some(WidgetStatus { ready: true });
+    let via_main = api.replace("st", &pp, &both).await.unwrap();
+    assert_eq!((via_main.spec.size, via_main.status.clone()), (2, None));
+
+    let mut both = via_main.clone();
+    both.spec.size = 3;
+    both.status = Some(WidgetStatus { ready: true });
+    let via_status = api.replace_status("st", &pp, &both).await.unwrap();
+    assert_eq!(via_status.spec.size, 2);
+    assert_eq!(via_status.status, Some(WidgetStatus { ready: true }));
+    assert_ne!(
+        via_status.metadata.resource_version,
+        via_main.metadata.resource_version
+    );
+
+    // `both` still carries the version from before the status write.
+    let (code, reason) = api_error(api.replace_status("st", &pp, &both).await);
+    assert_eq!((code, reason.as_str()), (409, "Conflict"));
+
+    let read = api.get_status("st").await.unwrap();
+    assert_eq!((read.spec.size, read.status), (2, via_status.status));
 }
 
 /// A cluster-scoped kind is addressed without a namespace; `Namespace` is the

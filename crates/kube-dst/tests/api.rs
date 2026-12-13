@@ -1,5 +1,8 @@
 //! The conformance checks run against the simulated API server.
 
+// Shared helpers here are assertions; a panic is the failure report.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 mod conformance;
 
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace};
@@ -12,7 +15,7 @@ fn client() -> Client {
     let mut registry = Registry::new();
     registry.register::<ConfigMap>();
     registry.register::<Namespace>();
-    registry.register::<Widget>();
+    registry.register_crd::<Widget>();
     ApiServer::new(Cluster::new(0), registry).client("default")
 }
 
@@ -29,6 +32,27 @@ async fn create_naming() {
 #[tokio::test]
 async fn custom_resource_round_trip() {
     conformance::custom_resource_round_trip(client(), "default").await;
+}
+
+#[tokio::test]
+async fn status_subresource_isolates_spec_and_status() {
+    conformance::status_subresource_isolates_spec_and_status(client(), "default").await;
+}
+
+#[tokio::test]
+async fn status_is_not_served_for_kinds_without_the_subresource() {
+    let api: kube::Api<ConfigMap> = kube::Api::namespaced(client(), "default");
+    let cm = ConfigMap {
+        metadata: kube::api::ObjectMeta {
+            name: Some("plain".into()),
+            ..Default::default()
+        },
+        ..ConfigMap::default()
+    };
+    let pp = kube::api::PostParams::default();
+    api.create(&pp, &cm).await.unwrap();
+    let (code, reason) = conformance::api_error(api.replace_status("plain", &pp, &cm).await);
+    assert_eq!((code, reason.as_str()), (404, "NotFound"));
 }
 
 #[tokio::test]

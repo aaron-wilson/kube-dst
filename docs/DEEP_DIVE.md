@@ -56,7 +56,8 @@ The request path is short and boring on purpose:
    anything else is `404 NotFound`, as on a real server.
 2. **Dispatch by verb.** `GET` on a name is a read, `GET` on a collection is a
    list, `POST` on a collection is a create, `PUT` on a name is a replace,
-   `DELETE` on a name is a delete.
+   `DELETE` on a name is a delete. `GET` and `PUT` on `{name}/status` read the
+   object and replace only its status.
 3. **Apply to ground truth.** The store holds every object as JSON keyed by
    group/version/kind, namespace and name in ordered maps. It assigns `uid`,
    `resourceVersion` and `generateName` suffixes, and enforces the same
@@ -143,10 +144,19 @@ yet.
 | Periodic watch bookmarks | ✗ | Not sent; clients resume from the last event's version instead. |
 | `410 Gone` / event-log compaction | ✗ | The log is never compacted, so old versions always replay. |
 | List pagination (`limit`, `continue`) | ✗ | `limit` is ignored; every list returns all matches in one page. |
-| Patch, `/status` | ✗ | Not served yet: `405 MethodNotAllowed` and `404 NotFound`. |
+| Status subresource | ✓ | For kinds registered with one: `GET` and `PUT` on `/status`; the main endpoint ignores `status`, the status endpoint ignores everything else. A custom resource is registered with its `CustomResourceDefinition`, which says whether it has one. |
+| Other subresources (`/scale`, `/finalize`, ...) | ✗ | `404 NotFound`. |
+| Patch | ✗ | Not served yet: `405 MethodNotAllowed`, on `/status` too. |
 | Admission webhooks, RBAC, schema validation | ✗ | Out of scope. |
 
 ## Traps
+
+- **Status is a separate write path, and the store has to know it.** For a kind
+  with a status subresource, a real API server ignores `status` on the main
+  endpoint and ignores everything except `status` on `/status`. A simulator that
+  lets a plain replace write status will happily pass a controller that would
+  never update status on a real cluster. The rule lives in the store, not the
+  router, so writes that bypass HTTP obey it too.
 
 - **`/api/v1/namespaces/{name}` is not a namespaced path.** It addresses the
   `Namespace` object itself (and `.../status`, `.../finalize` its subresources),

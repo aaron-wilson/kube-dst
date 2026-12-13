@@ -72,6 +72,22 @@ pub(crate) fn replace(
     }
 }
 
+pub(crate) fn replace_status(
+    cluster: &Cluster,
+    rt: &ResourceType,
+    at: &Addressed<'_>,
+    body: &[u8],
+) -> Reply {
+    let obj = match parse(body) {
+        Ok(obj) => obj,
+        Err(message) => return response::bad_request(&message),
+    };
+    match cluster.with(|store, _| store.replace_status(&at.key(rt), obj)) {
+        Ok(obj) => response::json(StatusCode::OK, &obj),
+        Err(err) => response::store_error(rt, &err),
+    }
+}
+
 pub(crate) fn delete(cluster: &Cluster, rt: &ResourceType, at: &Addressed<'_>) -> Reply {
     match cluster.with(|store, _| store.delete(&at.key(rt))) {
         Ok(obj) => response::json(StatusCode::OK, &obj),

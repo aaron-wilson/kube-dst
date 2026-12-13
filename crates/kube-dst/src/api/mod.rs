@@ -33,6 +33,11 @@ pub struct ApiServer {
 impl ApiServer {
     /// A server for `cluster` serving the types in `registry`.
     pub fn new(cluster: Cluster, registry: Registry) -> Self {
+        cluster.with(|store, _| {
+            for rt in registry.types().filter(|rt| rt.status_subresource) {
+                store.serve_status(&rt.gvk);
+            }
+        });
         Self {
             cluster,
             registry: Arc::new(registry),
@@ -59,9 +64,11 @@ impl ApiServer {
         if target.namespace.is_some() && !rt.namespaced {
             return response::not_served();
         }
-        if target.subresource.is_some() {
-            return response::not_served();
-        }
+        let on_status = match target.subresource.as_deref() {
+            None => false,
+            Some("status") if rt.status_subresource => true,
+            Some(_) => return response::not_served(),
+        };
         let query = request::parse_query(parts.uri.query());
         // Dry runs must not persist; refusing them beats silently writing.
         if query.contains_key("dryRun") {
@@ -90,6 +97,14 @@ impl ApiServer {
             return response::not_served();
         }
         let cluster = &self.cluster;
+        if on_status {
+            // The status endpoint reads the whole object and writes only its status.
+            return match (&parts.method, addressed) {
+                (&Method::GET, Some(at)) => handlers::get(cluster, rt, &at),
+                (&Method::PUT, Some(at)) => handlers::replace_status(cluster, rt, &at, &body),
+                _ => response::method_not_allowed(),
+            };
+        }
         match (&parts.method, addressed) {
             (&Method::GET, Some(at)) => handlers::get(cluster, rt, &at),
             (&Method::GET, None) if query.get("watch").is_some_and(|w| w == "true" || w == "1") => {

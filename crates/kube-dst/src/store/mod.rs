@@ -11,25 +11,20 @@ mod meta;
 mod names;
 #[cfg(test)]
 mod tests;
+mod update;
 mod validate;
 
 pub use error::StoreError;
 pub use events::{EventKind, StoreEvent};
 pub use key::{Gvk, ObjectKey};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use events::EventLog;
 use rand_core::RngCore;
 use serde_json::Value;
+use update::{Part, copy_status};
 use validate::{check_namespace, stamp_type};
-
-/// Retries for a unique `generateName` before reporting `AlreadyExists`; recent
-/// API servers also retry collisions rather than failing on the first one.
-const GENERATE_NAME_ATTEMPTS: usize = 8;
-
-/// Fields the server owns: kept from the stored object on every replace.
-const SERVER_OWNED_FIELDS: [&str; 2] = ["uid", "creationTimestamp"];
 
 /// The result of a list: matching objects plus the resourceVersion they reflect.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +41,8 @@ pub struct Store {
     objects: BTreeMap<ObjectKey, Value>,
     resource_version: u64,
     events: EventLog,
+    /// Kinds whose `status` is written only through the status subresource.
+    status_kinds: BTreeSet<Gvk>,
 }
 
 impl Store {
@@ -57,6 +54,18 @@ impl Store {
     /// The resourceVersion of the most recent mutation.
     pub fn resource_version(&self) -> u64 {
         self.resource_version
+    }
+
+    /// Declares that `gvk` has a status subresource: from now on its `status`
+    /// changes only through [`Store::replace_status`], and every other write
+    /// leaves it alone, as on a real API server.
+    pub fn serve_status(&mut self, gvk: &Gvk) {
+        self.status_kinds.insert(gvk.clone());
+    }
+
+    /// Whether `gvk` was declared to have a status subresource.
+    pub fn serves_status(&self, gvk: &Gvk) -> bool {
+        self.status_kinds.contains(gvk)
     }
 
     /// Creates an object, assigning its name (from `generateName` if needed),
@@ -75,7 +84,10 @@ impl Store {
             ));
         }
         check_namespace(&obj, namespace)?;
-        let key = self.choose_key(gvk, namespace, &obj, rng)?;
+        if self.serves_status(gvk) {
+            copy_status(&Value::Null, &mut obj);
+        }
+        let key = names::choose_key(&self.objects, gvk, namespace, &obj, rng)?;
         meta::set(&mut obj, "name", &key.name)?;
         meta::set_or_remove(&mut obj, "namespace", namespace)?;
         meta::set(&mut obj, "uid", &names::uid(rng))?;
@@ -108,38 +120,15 @@ impl Store {
     /// Replaces an existing object. A `resourceVersion` in the body is a
     /// precondition; without one the replace is unconditional. Replacing an
     /// object with an identical one changes nothing, including its version.
-    pub fn replace(&mut self, key: &ObjectKey, mut obj: Value) -> Result<Value, StoreError> {
-        stamp_type(&mut obj, &key.gvk)?;
-        let existing = self.get(key)?.clone();
-        if meta::get(&obj, "name").is_some_and(|n| n != key.name) {
-            return Err(StoreError::BadRequest(format!(
-                "the name of the object does not match the name on the URL ({})",
-                key.name
-            )));
-        }
-        check_namespace(&obj, key.namespace.as_deref())?;
-        let current_rv = stored_version(&existing);
-        if meta::resource_version(&obj)?.is_some_and(|rv| rv != current_rv) {
-            return Err(conflict(
-                key,
-                "the object has been modified; please apply your changes to the latest version and try again",
-            ));
-        }
-        if let (Some(sent), Some(stored)) = (meta::get(&obj, "uid"), meta::get(&existing, "uid"))
-            && sent != stored
-        {
-            return Err(conflict(key, "Precondition failed: UID mismatch"));
-        }
-        for field in SERVER_OWNED_FIELDS {
-            meta::set_or_remove(&mut obj, field, meta::get(&existing, field))?;
-        }
-        meta::set(&mut obj, "name", &key.name)?;
-        meta::set_or_remove(&mut obj, "namespace", key.namespace.as_deref())?;
-        meta::set(&mut obj, "resourceVersion", &current_rv.to_string())?;
-        if obj == existing {
-            return Ok(existing);
-        }
-        Ok(self.commit(EventKind::Modified, key.clone(), obj))
+    /// For a kind with a status subresource the body's `status` is ignored.
+    pub fn replace(&mut self, key: &ObjectKey, obj: Value) -> Result<Value, StoreError> {
+        self.update(key, obj, Part::Main)
+    }
+
+    /// Replaces only the `status` of an existing object, taking it from `obj`
+    /// and ignoring every other field apart from the preconditions.
+    pub fn replace_status(&mut self, key: &ObjectKey, obj: Value) -> Result<Value, StoreError> {
+        self.update(key, obj, Part::Status)
     }
 
     /// Deletes an object, returning its final state stamped with the
@@ -150,36 +139,6 @@ impl Store {
             .remove(key)
             .ok_or_else(|| StoreError::NotFound(Box::new(key.clone())))?;
         Ok(self.record(EventKind::Deleted, key.clone(), obj))
-    }
-
-    fn choose_key(
-        &self,
-        gvk: &Gvk,
-        namespace: Option<&str>,
-        obj: &Value,
-        rng: &mut impl RngCore,
-    ) -> Result<ObjectKey, StoreError> {
-        if let Some(name) = meta::get(obj, "name") {
-            let key = ObjectKey::new(gvk, namespace, name);
-            if self.objects.contains_key(&key) {
-                return Err(StoreError::AlreadyExists(Box::new(key)));
-            }
-            return Ok(key);
-        }
-        let prefix = meta::get(obj, "generateName")
-            .ok_or_else(|| StoreError::Invalid("name or generateName is required".into()))?;
-        let mut last = None;
-        for _ in 0..GENERATE_NAME_ATTEMPTS {
-            let name = format!("{prefix}{}", names::generate_suffix(rng));
-            let key = ObjectKey::new(gvk, namespace, &name);
-            if !self.objects.contains_key(&key) {
-                return Ok(key);
-            }
-            last = Some(key);
-        }
-        Err(StoreError::AlreadyExists(Box::new(
-            last.unwrap_or_else(|| ObjectKey::new(gvk, namespace, prefix)),
-        )))
     }
 
     /// Changes after `resource_version` to objects of `gvk`, oldest first.
@@ -214,16 +173,5 @@ impl Store {
             object: obj.clone(),
         });
         obj
-    }
-}
-
-fn stored_version(obj: &Value) -> u64 {
-    meta::resource_version(obj).ok().flatten().unwrap_or(0)
-}
-
-fn conflict(key: &ObjectKey, reason: &str) -> StoreError {
-    StoreError::Conflict {
-        key: Box::new(key.clone()),
-        reason: reason.to_owned(),
     }
 }

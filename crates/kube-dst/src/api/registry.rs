@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use kube::core::{ClusterResourceScope, NamespaceResourceScope, Resource};
+use kube::core::{ClusterResourceScope, CustomResourceExt, NamespaceResourceScope, Resource};
 
 use crate::store::Gvk;
 
@@ -29,6 +29,8 @@ pub struct ResourceType {
     pub plural: String,
     /// Whether objects live in a namespace.
     pub namespaced: bool,
+    /// Whether `status` is served at `/status` and protected from other writes.
+    pub status_subresource: bool,
 }
 
 impl ResourceType {
@@ -55,8 +57,43 @@ impl Registry {
         Self::default()
     }
 
-    /// Serves resource type `K`, built-in or custom.
+    /// Serves resource type `K` without a status subresource, like `ConfigMap`.
     pub fn register<K>(&mut self)
+    where
+        K: Resource<DynamicType = ()>,
+        K::Scope: ScopeKind,
+    {
+        self.insert::<K>(false);
+    }
+
+    /// Serves a built-in type `K` that has a status subresource, like `Job`.
+    pub fn register_with_status<K>(&mut self)
+    where
+        K: Resource<DynamicType = ()>,
+        K::Scope: ScopeKind,
+    {
+        self.insert::<K>(true);
+    }
+
+    /// Serves custom resource `K`, with a status subresource if its
+    /// `CustomResourceDefinition` declares one.
+    pub fn register_crd<K>(&mut self)
+    where
+        K: Resource<DynamicType = ()> + CustomResourceExt,
+        K::Scope: ScopeKind,
+    {
+        let crd = serde_json::to_value(K::crd()).unwrap_or_default();
+        let version = K::version(&());
+        let declared = crd["spec"]["versions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| v["name"].as_str() == Some(version.as_ref()))
+            .any(|v| v["subresources"]["status"].is_object());
+        self.insert::<K>(declared);
+    }
+
+    fn insert<K>(&mut self, status_subresource: bool)
     where
         K: Resource<DynamicType = ()>,
         K::Scope: ScopeKind,
@@ -65,6 +102,7 @@ impl Registry {
             gvk: Gvk::new(&K::group(&()), &K::version(&()), &K::kind(&())),
             plural: K::plural(&()).into_owned(),
             namespaced: <K::Scope as ScopeKind>::NAMESPACED,
+            status_subresource,
         };
         let path = (
             rt.gvk.group.clone(),
@@ -72,6 +110,11 @@ impl Registry {
             rt.plural.clone(),
         );
         self.by_path.insert(path, rt);
+    }
+
+    /// Every served type, in path order.
+    pub fn types(&self) -> impl Iterator<Item = &ResourceType> {
+        self.by_path.values()
     }
 
     /// Finds the type served at `/{group}/{version}/{plural}`.
