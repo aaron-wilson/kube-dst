@@ -141,7 +141,8 @@ impl ApiServer {
         let view = if parts.method == Method::GET && !is_watch {
             let (current, oldest) =
                 cluster.read(|store| (store.resource_version(), store.compacted_through()));
-            match reads::choose(&query, current, oldest, faults) {
+            let what = format!("{} {}", parts.method, parts.uri.path());
+            match reads::choose(&query, current, oldest, faults, &what) {
                 Ok(view) => view,
                 Err(reply) => return *reply,
             }
@@ -218,12 +219,13 @@ impl Service<Request<kube::client::Body>> for ApiServer {
         let trace = server.trace.as_ref().map(|(trace, _)| trace.clone());
         let crash = server.crash.clone();
         let is_write = request.method() != Method::GET;
+        let what = format!("{} {}", request.method(), request.uri().path());
         let faults = server.faults.clone();
         Box::pin(async move {
             let mut injected = None;
             if let Some(faults) = &faults {
                 tokio::time::sleep(faults.latency()).await;
-                injected = faults.injected().filter(|_| is_write);
+                injected = faults.injected(is_write, &what);
             }
             let response = match injected {
                 Some(fault) => response::injected(fault),
@@ -240,7 +242,7 @@ impl Service<Request<kube::client::Body>> for ApiServer {
                 trace.record(line);
             }
             if let (Some(faults), Some(switch)) = (&faults, &crash)
-                && faults.crashed()
+                && faults.crashed(&what)
             {
                 // The request took effect, but the process that sent it is
                 // dead and must not see the answer. tower's Buffer runs this

@@ -125,6 +125,21 @@ FAIL seed=0x2 (3/100): "at most one Job per Backup" violated at step 5 (virtual 
   trace:   target/kube-dst/0x2.trace.jsonl
 ```
 
+Under the replay lines the report lists the failure *shrunk*: the fewest of
+the faults that fired which, on their own, still break the same invariant from
+the same seed. Every fault decision in a run is numbered as it is reached,
+whether or not it fires. A replay can be told to let only some numbered
+decisions fire; all the random draws are still made, so everything else is
+decided exactly as before. Delta debugging (Zeller's ddmin) then searches for
+the smallest such set, within a budget of 200 runs. For the planted duplicate
+Job above it keeps two of three:
+
+```
+  shrunk to 2 of 3 faults:
+    #21 watch of Backup dropped
+    #32 stale read at rv 0 for GET /apis/batch/v1/namespaces/default/jobs
+```
+
 `KUBE_DST_SEED` overrides the test's seed range, so the replay runs that one
 seed and nothing else; `KUBE_DST_TRACE_DIR` moves the traces. The test name in
 the replay command comes from the test harness, which names each test's thread

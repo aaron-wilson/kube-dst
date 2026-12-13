@@ -4,7 +4,7 @@ mod layer;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use layer::{FaultLayer, Injected};
+pub(crate) use layer::{Decision, FaultLayer, Injected};
 
 use std::time::Duration;
 

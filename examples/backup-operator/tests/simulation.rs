@@ -215,6 +215,7 @@ fn a_failing_sweep_reports_the_seed_the_replay_command_and_the_trace() {
         "{}",
         saved.display()
     );
+    assert!(report.contains("\n  shrunk to 2 of 3 faults:"), "{report}");
     let lines = std::fs::read_to_string(&saved).unwrap();
     assert_eq!(lines.lines().count(), failure.trace.len());
 }
@@ -278,6 +279,13 @@ fn stale_reads_expose_the_planted_duplicate_job_bug() {
         .unwrap_err();
     assert_eq!(failure.invariant, "at most one Job per Backup");
     assert_eq!(failure.step, 5);
+    // Of the faults that fired, these two are enough on their own: the dropped
+    // Backup watch that makes the reconcile retry, and its stale Job list.
+    let shrunk = shrunk_faults(&failure);
+    assert_eq!(shrunk.len(), 2, "{shrunk:?}");
+    assert!(shrunk[0].contains("watch of Backup dropped"), "{shrunk:?}");
+    assert!(shrunk[1].contains("stale read at rv 0"), "{shrunk:?}");
+    assert!(shrunk[1].contains("/jobs"), "{shrunk:?}");
     assert!(
         failure
             .trace
@@ -299,12 +307,27 @@ fn a_crash_while_releasing_exposes_the_planted_leaked_registration() {
         .try_run()
         .unwrap_err();
     assert_eq!(failure.invariant, "no registration outlives its Backup");
+    // The one crash that matters is the one right after dropping the finalizer.
+    let shrunk = shrunk_faults(&failure);
+    assert_eq!(shrunk.len(), 1, "{shrunk:?}");
+    assert!(
+        shrunk[0].contains("crash after PUT /apis/backup.example.com"),
+        "{shrunk:?}"
+    );
     let crash = failure
         .trace
         .iter()
         .position(|l| l.contains("crash before the response was seen"))
         .unwrap();
     assert!(failure.trace[crash - 1].contains("PUT /apis/backup.example.com"));
+}
+
+fn shrunk_faults(failure: &kube_dst::Failure) -> Vec<String> {
+    failure
+        .replay
+        .as_ref()
+        .and_then(|r| r.shrunk.clone())
+        .unwrap_or_default()
 }
 
 fn stale_world_faults() -> Faults {

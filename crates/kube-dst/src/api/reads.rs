@@ -36,12 +36,13 @@ pub(crate) fn choose(
     current: u64,
     oldest: u64,
     faults: Option<&FaultLayer>,
+    what: &str,
 ) -> Result<View, Box<http::Response<ResponseBody>>> {
     let requested = query.get("resourceVersion").map(String::as_str);
     let matching = query.get("resourceVersionMatch").map(String::as_str);
     let stale = |floor: u64| {
         faults
-            .and_then(|f| f.stale_version(floor.max(oldest), current))
+            .and_then(|f| f.stale_version(floor.max(oldest), current, what))
             .map_or(View::Latest, View::At)
     };
     let version = match requested {
@@ -99,7 +100,7 @@ mod tests {
 
     #[test]
     fn without_faults_every_read_is_fresh_or_exact() {
-        let at = |pairs: &[(&str, &str)]| choose(&query(pairs), 10, 3, None);
+        let at = |pairs: &[(&str, &str)]| choose(&query(pairs), 10, 3, None, "r");
         assert_eq!(at(&[]).ok(), Some(View::Latest));
         assert_eq!(at(&[("resourceVersion", "0")]).ok(), Some(View::Latest));
         assert_eq!(at(&[("resourceVersion", "7")]).ok(), Some(View::Latest));
@@ -117,15 +118,27 @@ mod tests {
     fn stale_reads_stay_within_what_the_request_allows() {
         let faults = FaultLayer::new(Faults::none().stale_reads(1.0).stale_window(100), 9);
         for _ in 0..200 {
-            let any = choose(&query(&[("resourceVersion", "0")]), 50, 5, Some(&faults));
+            let any = choose(
+                &query(&[("resourceVersion", "0")]),
+                50,
+                5,
+                Some(&faults),
+                "r",
+            );
             if let Ok(View::At(v)) = any {
                 assert!((5..50).contains(&v), "{v}");
             }
-            let newer = choose(&query(&[("resourceVersion", "40")]), 50, 5, Some(&faults));
+            let newer = choose(
+                &query(&[("resourceVersion", "40")]),
+                50,
+                5,
+                Some(&faults),
+                "r",
+            );
             if let Ok(View::At(v)) = newer {
                 assert!((40..50).contains(&v), "{v}");
             }
-            let fresh = choose(&query(&[]), 50, 5, Some(&faults));
+            let fresh = choose(&query(&[]), 50, 5, Some(&faults), "r");
             assert_eq!(
                 fresh.ok(),
                 Some(View::Latest),

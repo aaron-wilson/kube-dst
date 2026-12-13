@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{Failure, Replay, Report, SimBuilder, run};
+use super::{Failure, Replay, Report, SimBuilder, run, shrink};
 use crate::config::Config;
 
 /// Runs every seed of the world's range, or only `KUBE_DST_SEED` when set,
@@ -21,14 +21,22 @@ pub(super) fn sweep(world: &SimBuilder) -> Result<Report, Failure> {
         "the seed range is empty".to_owned(),
     ));
     for (n, seed) in (1u64..).zip(seeds) {
-        match run::run(world, seed) {
-            Ok(report) => last = Ok(report),
-            Err(mut failure) => {
+        match run::run(world, seed, None) {
+            (Ok(report), _) => last = Ok(report),
+            (Err(mut failure), fired) => {
                 failure.position = (n, total);
                 let trace_file = save(&config.trace_dir, &failure).ok();
+                let indices: Vec<u64> = fired.iter().map(|d| d.index).collect();
+                let shrunk = if world.shrink {
+                    shrink::shrink(world, &failure, &indices)
+                } else {
+                    None
+                };
                 failure.replay = Some(Box::new(Replay {
                     test: test_name(),
                     trace_file,
+                    faults_fired: fired.len(),
+                    shrunk,
                 }));
                 return Err(failure);
             }

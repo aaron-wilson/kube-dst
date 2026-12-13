@@ -173,13 +173,14 @@ async fn next_frame(mut f: Follow) -> Option<(Result<Frame<Bytes>, Infallible>, 
         f.seen = f.seen.max(version);
         if !lines.is_empty() {
             if let Some(faults) = &f.faults {
-                if faults.watch_dropped() {
-                    f.note(&format!("watch of {} dropped", f.gvk.kind));
+                let what = format!("watch of {}", f.gvk.kind);
+                if faults.watch_dropped(&what) {
+                    f.note(&format!("{what} dropped"));
                     return None;
                 }
-                if let Some(delay) = faults.watch_delay() {
+                if let Some(delay) = faults.watch_delay(&what) {
                     let ms = delay.as_millis();
-                    f.note(&format!("watch of {} delayed {ms} ms", f.gvk.kind));
+                    f.note(&format!("{what} delayed {ms} ms"));
                     tokio::time::sleep(delay).await;
                 }
             }

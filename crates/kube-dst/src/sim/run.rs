@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,28 +11,37 @@ use super::{Failure, Report, SimBuilder};
 use crate::actors::ActorContext;
 use crate::api::ApiServer;
 use crate::cluster::{Cluster, StoreObserver};
-use crate::faults::FaultLayer;
+use crate::faults::{Decision, FaultLayer};
 use crate::invariants::Checker;
 use crate::trace::Trace;
 
 /// Spreads actor seeds apart so neighbouring actors get unrelated streams.
 const ACTOR_SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
 
-pub(super) fn run(world: &SimBuilder, seed: u64) -> Result<Report, Failure> {
+/// The outcome of one run and the faults that fired in it.
+pub(super) type Outcome = (Result<Report, Failure>, Vec<Decision>);
+
+/// Runs `world` once from `seed`. With `keep`, only the fault decisions it
+/// numbers may fire; every random draw is still made, so the rest of the run
+/// is decided exactly as without it.
+pub(super) fn run(world: &SimBuilder, seed: u64, keep: Option<BTreeSet<u64>>) -> Outcome {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
         .build();
     match runtime {
-        Ok(runtime) => runtime.block_on(simulate(world, seed)),
-        Err(error) => Err(Failure::setup(
-            seed,
-            format!("the simulator starts: {error}"),
-        )),
+        Ok(runtime) => runtime.block_on(simulate(world, seed, keep)),
+        Err(error) => (
+            Err(Failure::setup(
+                seed,
+                format!("the simulator starts: {error}"),
+            )),
+            Vec::new(),
+        ),
     }
 }
 
-async fn simulate(world: &SimBuilder, seed: u64) -> Result<Report, Failure> {
+async fn simulate(world: &SimBuilder, seed: u64, keep: Option<BTreeSet<u64>>) -> Outcome {
     // kube-runtime's retry backoff draws jitter from this thread's `fastrand`
     // generator; seeding it makes the jitter part of the replay.
     fastrand::seed(seed);
@@ -50,7 +60,7 @@ async fn simulate(world: &SimBuilder, seed: u64) -> Result<Report, Failure> {
     cluster.observe(Arc::new(trace.clone()));
     let observer: Arc<dyn StoreObserver> = checker.clone();
     cluster.observe(observer);
-    let faults = Arc::new(FaultLayer::new(world.faults.clone(), seed));
+    let faults = Arc::new(FaultLayer::new(world.faults.clone(), seed).keeping(keep));
     let server =
         ApiServer::new(cluster.clone(), world.registry.clone()).with_faults(Arc::clone(&faults));
 
@@ -107,7 +117,7 @@ async fn simulate(world: &SimBuilder, seed: u64) -> Result<Report, Failure> {
     }
     trace.record(json!({ "event": "end" }));
 
-    match checker.broken() {
+    let outcome = match checker.broken() {
         Some(broken) => Err(Failure {
             seed,
             invariant: broken.name,
@@ -122,7 +132,8 @@ async fn simulate(world: &SimBuilder, seed: u64) -> Result<Report, Failure> {
             trace: trace.lines(),
             cluster,
         }),
-    }
+    };
+    (outcome, faults.fired())
 }
 
 /// Waits until nothing has happened for `quiet_for`, or gives up after

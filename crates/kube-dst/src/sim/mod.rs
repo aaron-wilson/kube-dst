@@ -2,6 +2,7 @@
 
 mod report;
 mod run;
+mod shrink;
 mod supervisor;
 mod sweep;
 
@@ -41,6 +42,7 @@ impl Sim {
             quiet_for: Duration::from_secs(5),
             settle_within: Duration::from_secs(120),
             faults: Faults::default(),
+            shrink: true,
             seeds: 0..1,
             duration: Duration::from_secs(60),
             namespace: "default".to_owned(),
@@ -61,6 +63,7 @@ pub struct SimBuilder {
     pub(crate) quiet_for: Duration,
     pub(crate) settle_within: Duration,
     pub(crate) faults: Faults,
+    pub(crate) shrink: bool,
     pub(crate) seeds: Range<u64>,
     pub(crate) duration: Duration,
     pub(crate) namespace: String,
@@ -170,6 +173,13 @@ impl SimBuilder {
     pub fn settle(mut self, quiet_for: Duration, within: Duration) -> Self {
         self.quiet_for = quiet_for;
         self.settle_within = within;
+        self
+    }
+
+    /// Whether a failure is shrunk to the fewest faults that still cause it,
+    /// at the cost of up to a few hundred extra runs. Defaults to on.
+    pub fn shrink(mut self, shrink: bool) -> Self {
+        self.shrink = shrink;
         self
     }
 

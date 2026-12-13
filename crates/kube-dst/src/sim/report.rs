@@ -48,6 +48,11 @@ pub struct Replay {
     pub test: Option<String>,
     /// Where the trace was saved, if it could be.
     pub trace_file: Option<PathBuf>,
+    /// How many faults fired in the failing run.
+    pub faults_fired: usize,
+    /// The fewest of those faults that still break the same invariant on
+    /// their own, each as `#index what`; `None` if not shrunk.
+    pub shrunk: Option<Vec<String>>,
 }
 
 impl fmt::Display for Failure {
@@ -71,13 +76,23 @@ impl fmt::Display for Failure {
             self.seed
         )?;
         match replay.and_then(|r| r.trace_file.as_ref()) {
-            Some(path) => write!(f, "\n  trace:   {}", path.display()),
+            Some(path) => write!(f, "\n  trace:   {}", path.display())?,
             None => write!(
                 f,
                 "\n  trace:   (not saved; {} lines in the report)",
                 self.trace.len()
-            ),
+            )?,
         }
+        if let Some(replay) = replay
+            && let Some(shrunk) = &replay.shrunk
+        {
+            let (kept, of) = (shrunk.len(), replay.faults_fired);
+            write!(f, "\n  shrunk to {kept} of {of} faults:")?;
+            for fault in shrunk {
+                write!(f, "\n    {fault}")?;
+            }
+        }
+        Ok(())
     }
 }
 
