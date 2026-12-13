@@ -11,7 +11,6 @@ use http::{HeaderValue, Response, header::CONTENT_TYPE};
 use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
 use serde_json::{Value, json};
-use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::registry::ResourceType;
@@ -29,7 +28,6 @@ const INITIAL_EVENTS_END: &str = "k8s.io/initial-events-end";
 
 struct Follow {
     cluster: Cluster,
-    changes: watch::Receiver<u64>,
     gvk: Gvk,
     namespace: Option<String>,
     seen: u64,
@@ -59,8 +57,6 @@ pub(crate) fn watch(
     };
     let streaming_list = query.get("sendInitialEvents").is_some_and(|v| v == "true");
 
-    let mut changes = cluster.subscribe();
-    changes.borrow_and_update();
     let (seen, pending) = cluster.read(|store| match from {
         Some(rv) => (rv, VecDeque::new()),
         // Without a version the watch starts with the current state, sent as
@@ -82,7 +78,6 @@ pub(crate) fn watch(
 
     let follow = Follow {
         cluster: cluster.clone(),
-        changes,
         gvk: rt.gvk.clone(),
         namespace: namespace.map(str::to_owned),
         seen,
@@ -102,9 +97,12 @@ async fn next_frame(mut f: Follow) -> Option<(Result<Frame<Bytes>, Infallible>, 
         if let Some(bytes) = f.pending.pop_front() {
             return Some((Ok(Frame::data(bytes)), f));
         }
-        // Mark the current version seen before reading, so a change landing
+        // Register for the next change before reading, so a change landing
         // after the read still wakes the wait below.
-        f.changes.borrow_and_update();
+        let cluster = f.cluster.clone();
+        let changed = cluster.changes().notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         let (lines, version) = f.cluster.read(|store| {
             let lines: Vec<Bytes> = store
                 .events_since(f.seen, &f.gvk, f.namespace.as_deref())
@@ -118,11 +116,8 @@ async fn next_frame(mut f: Follow) -> Option<(Result<Frame<Bytes>, Infallible>, 
             continue;
         }
         tokio::select! {
-            changed = f.changes.changed() => {
-                if changed.is_err() {
-                    return None;
-                }
-            }
+            biased;
+            () = changed => {}
             () = tokio::time::sleep_until(f.deadline) => return None,
         }
     }

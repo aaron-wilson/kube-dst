@@ -813,6 +813,7 @@ name = "kube-dst"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "fastrand",
  "futures",
  "http",
  "http-body",

@@ -50,6 +50,14 @@ impl EventLog {
         self.events.push(event);
     }
 
+    /// Every change after `resource_version`, of any kind.
+    pub(crate) fn all_since(&self, resource_version: u64) -> &[StoreEvent] {
+        let start = self
+            .events
+            .partition_point(|e| e.resource_version <= resource_version);
+        &self.events[start..]
+    }
+
     /// Changes after `resource_version` to objects of `gvk`, optionally in one namespace.
     pub(crate) fn since<'a>(
         &'a self,

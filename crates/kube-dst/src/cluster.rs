@@ -1,28 +1,43 @@
 //! The shared, seeded state of one simulated cluster.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
-use tokio::sync::watch;
+use tokio::sync::Notify;
 
 use crate::store::Store;
 
+/// Something that wants to see every committed change to the store, in order,
+/// while the store is still locked: the trace and the invariant checker.
+pub trait StoreObserver: Send + Sync {
+    /// Called after each call that changed the store, with the version it had
+    /// before. Must not call back into the cluster.
+    fn changed(&self, store: &Store, previous_version: u64);
+}
+
 /// A handle to one simulated cluster: the ground-truth store and the seeded RNG
 /// every server-side random choice draws from. Cheap to clone; clones share state.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Cluster {
     shared: Arc<Shared>,
 }
 
-#[derive(Debug)]
-struct Shared {
-    state: Mutex<State>,
-    /// Publishes the store's resourceVersion after every change, waking watches.
-    changes: watch::Sender<u64>,
+impl std::fmt::Debug for Cluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cluster").finish_non_exhaustive()
+    }
 }
 
-#[derive(Debug)]
+struct Shared {
+    state: Mutex<State>,
+    /// Wakes watches after every change. Not a tokio `watch` channel: that
+    /// spreads waiters over shards picked by a thread-local random number, so
+    /// wake-up order would differ between runs of one seed.
+    changes: Notify,
+    observers: Mutex<Vec<Arc<dyn StoreObserver>>>,
+}
+
 struct State {
     store: Store,
     rng: ChaCha8Rng,
@@ -37,30 +52,36 @@ impl Cluster {
                     store: Store::new(),
                     rng: ChaCha8Rng::seed_from_u64(seed),
                 }),
-                changes: watch::Sender::new(0),
+                changes: Notify::new(),
+                observers: Mutex::new(Vec::new()),
             }),
         }
     }
 
-    /// Runs `f` with exclusive access to the store and the RNG, then wakes
-    /// watchers if the store changed.
+    /// Registers `observer` for every later change.
+    pub fn observe(&self, observer: Arc<dyn StoreObserver>) {
+        lock(&self.shared.observers).push(observer);
+    }
+
+    /// Runs `f` with exclusive access to the store and the RNG. If the store
+    /// changed, observers see the change before anyone else can, and watches
+    /// are woken.
     pub fn with<R>(&self, f: impl FnOnce(&mut Store, &mut ChaCha8Rng) -> R) -> R {
-        // A panic while holding the lock can only come from a bug in a closure;
-        // the store itself is never left half-written, so recover the guard.
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = lock(&self.shared.state);
         let State { store, rng } = &mut *state;
+        let before = store.resource_version();
         let result = f(store, rng);
-        let version = store.resource_version();
+        let changed = store.resource_version() != before;
+        if changed {
+            let observers = lock(&self.shared.observers).clone();
+            for observer in observers {
+                observer.changed(store, before);
+            }
+        }
         drop(state);
-        self.shared.changes.send_if_modified(|seen| {
-            let changed = *seen != version;
-            *seen = version;
-            changed
-        });
+        if changed {
+            self.shared.changes.notify_waiters();
+        }
         result
     }
 
@@ -69,8 +90,16 @@ impl Cluster {
         self.with(|store, _| f(store))
     }
 
-    /// A receiver that is marked changed whenever the store's version advances.
-    pub fn subscribe(&self) -> watch::Receiver<u64> {
-        self.shared.changes.subscribe()
+    /// Fires after every change to the store. Create and enable the
+    /// `Notified` future before reading the store, so a change landing in
+    /// between still wakes it.
+    pub fn changes(&self) -> &Notify {
+        &self.shared.changes
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while holding a lock can only come from a bug in a closure; the
+    // store is never left half-written, so recover the guard.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

@@ -95,6 +95,34 @@ cluster. Streaming lists (`sendInitialEvents=true`) are supported: the initial
 `ADDED` events are followed by the bookmark annotated
 `k8s.io/initial-events-end` that tells the client its cache is complete.
 
+### The simulation runner
+
+The server alone is a fake. The runner turns it into a test: it builds the
+cluster from a seed, starts each controller from a factory that receives an
+ordinary `kube::Client`, starts the actors, and checks every invariant after
+every change to ground truth.
+
+```rust
+Sim::builder()
+    .crd::<Backup>()
+    .resource_with_status::<Job>()
+    .controller("backup", move |client| backup_operator::run(client, scheduler.clone()))
+    .actor(actors::create(nightly))
+    .actor(actors::job_completer(Duration::from_secs(2)))   // stand-in for the kubelet
+    .always("at most one Job per Backup", |w| /* judged on ground truth */ true)
+    .seed(7)
+    .run();
+```
+
+Actors write to ground truth directly rather than through the API, so the
+simulated user, the stand-in kubelet and later the chaos monkey are never the
+ones the faults are aimed at. Invariants see a `World`, a typed read-only view of
+ground truth, never a controller's cache. They run while the store is still
+locked after each change, so they judge exactly the state that change produced.
+The first violation stops the run and reports the seed, the invariant, the
+resourceVersion of the change that broke it, the virtual time, and a JSON-lines
+trace of every request, store change and actor event.
+
 ### One semantics spec, many servers
 
 API-server behavior is checked by a conformance spec: plain async functions that
@@ -117,6 +145,23 @@ A failure is only useful if it replays. The rules that make that true:
   so a paused runtime advances them instantly and identically every run. When a
   client sends no `timeoutSeconds`, the simulator uses a fixed 30 minutes where a
   real server would pick a random duration.
+- **No randomness hidden in primitives.** tokio's `watch` channel picks the
+  shard a waiter registers on with a thread-local random number, which makes
+  wake-up order differ between runs. Watches are woken through a `Notify`
+  instead, which wakes waiters in a fixed order.
+- **Seeded dependency jitter.** kube-runtime's retry backoff adds jitter drawn
+  from the thread's `fastrand` generator. The runner seeds that generator from
+  the run's seed, so even a controller's retry timing replays.
+- **A clock on the grid.** A paused tokio clock starts a fraction of a
+  millisecond off the timer wheel's millisecond grid, by however long the
+  runtime took to start. The runner sleeps one virtual millisecond before
+  anything else, which puts the clock on the grid.
+- **Checked, not assumed.** The determinism test runs the example operator with
+  one and two Backups eleven times each and requires identical traces; six
+  Backups gave identical traces in 100 repeats and in five separate processes.
+  kube-runtime still keeps in-flight reconciles in a `HashMap` with a per-process
+  random hasher. No divergence has been observed from it, but it is the first
+  suspect if one appears.
 - **Same seed, same names.** Two clusters built from the same seed hand out the
   same generated names in the same order, which is what lets a trace from one run
   line up with its replay.

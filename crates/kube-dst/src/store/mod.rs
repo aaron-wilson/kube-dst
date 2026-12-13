@@ -151,6 +151,11 @@ impl Store {
         self.events.since(resource_version, gvk, namespace)
     }
 
+    /// Every change after `resource_version`, of any kind, oldest first.
+    pub fn changes_since(&self, resource_version: u64) -> &[StoreEvent] {
+        self.events.all_since(resource_version)
+    }
+
     fn commit(&mut self, kind: EventKind, key: ObjectKey, obj: Value) -> Value {
         let obj = self.record(kind, key.clone(), obj);
         self.objects.insert(key, obj.clone());

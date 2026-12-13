@@ -20,7 +20,9 @@ use http_body_util::BodyExt;
 use tower::Service;
 
 use crate::cluster::Cluster;
+use crate::trace::Trace;
 use handlers::Addressed;
+use serde_json::json;
 
 /// The simulated API server: routes REST requests for registered resource types
 /// to the cluster's ground-truth store.
@@ -28,6 +30,8 @@ use handlers::Addressed;
 pub struct ApiServer {
     cluster: Cluster,
     registry: Arc<Registry>,
+    /// Where requests are recorded, and the client name recorded with them.
+    trace: Option<(Trace, Arc<str>)>,
 }
 
 impl ApiServer {
@@ -41,6 +45,15 @@ impl ApiServer {
         Self {
             cluster,
             registry: Arc::new(registry),
+            trace: None,
+        }
+    }
+
+    /// The same server, recording every request in `trace` as made by `client`.
+    pub fn traced(&self, trace: Trace, client: &str) -> Self {
+        Self {
+            trace: Some((trace, Arc::from(client))),
+            ..self.clone()
         }
     }
 
@@ -132,6 +145,19 @@ impl Service<Request<kube::client::Body>> for ApiServer {
 
     fn call(&mut self, request: Request<kube::client::Body>) -> Self::Future {
         let server = self.clone();
-        Box::pin(async move { Ok(server.handle(request).await) })
+        let line = server.trace.as_ref().map(|(_, client)| {
+            let uri = request.uri();
+            let target = uri.path_and_query().map_or(uri.path(), |pq| pq.as_str());
+            json!({ "client": &**client, "request": format!("{} {target}", request.method()) })
+        });
+        let trace = server.trace.as_ref().map(|(trace, _)| trace.clone());
+        Box::pin(async move {
+            let response = server.handle(request).await;
+            if let (Some(trace), Some(mut line)) = (trace, line) {
+                line["status"] = response.status().as_u16().into();
+                trace.record(line);
+            }
+            Ok(response)
+        })
     }
 }

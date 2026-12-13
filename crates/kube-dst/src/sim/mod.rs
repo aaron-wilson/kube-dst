@@ -1,0 +1,157 @@
+//! The entry point: describe a world, then run it from a seed.
+
+mod report;
+mod run;
+
+pub use report::{Failure, Report};
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use kube::core::{CustomResourceExt, Resource};
+
+use crate::actors::Actor;
+use crate::api::{Registry, ScopeKind};
+use crate::invariants::Check;
+use crate::world::World;
+
+type Factory = Arc<dyn Fn(kube::Client) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Deterministic simulation of controllers against a simulated API server.
+#[derive(Debug, Clone, Copy)]
+pub struct Sim;
+
+impl Sim {
+    /// Starts describing a simulated world.
+    pub fn builder() -> SimBuilder {
+        SimBuilder {
+            registry: Registry::new(),
+            controllers: Vec::new(),
+            actors: Vec::new(),
+            always: Vec::new(),
+            seed: 0,
+            duration: Duration::from_secs(60),
+            namespace: "default".to_owned(),
+        }
+    }
+}
+
+/// A simulated world: the served kinds, the controllers under test, the
+/// actors around them, and the invariants that must hold.
+#[derive(Clone)]
+pub struct SimBuilder {
+    pub(crate) registry: Registry,
+    pub(crate) controllers: Vec<(String, Factory)>,
+    pub(crate) actors: Vec<Arc<dyn Actor>>,
+    pub(crate) always: Vec<(String, Check)>,
+    pub(crate) seed: u64,
+    pub(crate) duration: Duration,
+    pub(crate) namespace: String,
+}
+
+impl std::fmt::Debug for SimBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimBuilder")
+            .field("controllers", &self.controllers.len())
+            .field("actors", &self.actors.len())
+            .field("always", &self.always.len())
+            .field("seed", &self.seed)
+            .field("duration", &self.duration)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SimBuilder {
+    /// Serves custom resource `K`, with a status subresource if its CRD has one.
+    pub fn crd<K>(mut self) -> Self
+    where
+        K: Resource<DynamicType = ()> + CustomResourceExt,
+        K::Scope: ScopeKind,
+    {
+        self.registry.register_crd::<K>();
+        self
+    }
+
+    /// Serves built-in kind `K`, without a status subresource.
+    pub fn resource<K>(mut self) -> Self
+    where
+        K: Resource<DynamicType = ()>,
+        K::Scope: ScopeKind,
+    {
+        self.registry.register::<K>();
+        self
+    }
+
+    /// Serves built-in kind `K` with its status subresource, like `Job`.
+    pub fn resource_with_status<K>(mut self) -> Self
+    where
+        K: Resource<DynamicType = ()>,
+        K::Scope: ScopeKind,
+    {
+        self.registry.register_with_status::<K>();
+        self
+    }
+
+    /// Runs a controller: `factory` gets a client of the simulated API server
+    /// and returns the controller's main future, exactly as it would run in
+    /// production. It is called again for every run.
+    pub fn controller<F, Fut>(mut self, name: &str, factory: F) -> Self
+    where
+        F: Fn(kube::Client) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let factory: Factory = Arc::new(move |client| Box::pin(factory(client)));
+        self.controllers.push((name.to_owned(), factory));
+        self
+    }
+
+    /// Adds an actor.
+    pub fn actor(mut self, actor: impl Actor) -> Self {
+        self.actors.push(Arc::new(actor));
+        self
+    }
+
+    /// An invariant that must hold after every change to ground truth.
+    pub fn always(
+        mut self,
+        name: &str,
+        check: impl Fn(&World<'_>) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.always.push((name.to_owned(), Arc::new(check)));
+        self
+    }
+
+    /// The seed that decides every random choice. Defaults to 0.
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// How much virtual time a run lasts. Defaults to 60 seconds.
+    pub fn run_for(mut self, duration: Duration) -> Self {
+        self.duration = duration;
+        self
+    }
+
+    /// The default namespace of controller clients. Defaults to `default`.
+    pub fn namespace(mut self, namespace: &str) -> Self {
+        self.namespace = namespace.to_owned();
+        self
+    }
+
+    /// Runs the world once and panics with the failure report if an invariant
+    /// breaks.
+    #[expect(clippy::panic, reason = "a test harness reports failure by panicking")]
+    pub fn run(&self) -> Report {
+        match self.try_run() {
+            Ok(report) => report,
+            Err(failure) => panic!("{failure}"),
+        }
+    }
+
+    /// Runs the world once from its seed.
+    pub fn try_run(&self) -> Result<Report, Failure> {
+        run::run(self, self.seed)
+    }
+}
