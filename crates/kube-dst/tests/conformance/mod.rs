@@ -259,6 +259,113 @@ pub async fn status_patch(client: Client, ns: &str) {
     assert_eq!(on_main.status, Some(WidgetStatus { ready: true }));
 }
 
+fn labelled(name: &str, labels: &[(&str, &str)]) -> ConfigMap {
+    let mut cm = config_map(name, "x");
+    let labels = labels
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+    cm.metadata.labels = Some(labels.collect());
+    cm
+}
+
+fn listed(list: &kube::core::ObjectList<ConfigMap>) -> Vec<String> {
+    list.items
+        .iter()
+        .map(|cm| cm.metadata.name.clone().unwrap())
+        .collect()
+}
+
+/// Lists honor label selectors (every operator) and field selectors on name.
+pub async fn label_and_field_selectors_filter_lists(client: Client, ns: &str) {
+    let api: Api<ConfigMap> = Api::namespaced(client, ns);
+    let pp = PostParams::default();
+    for cm in [
+        labelled("sel-web", &[("app", "web"), ("tier", "front")]),
+        labelled("sel-api", &[("app", "api")]),
+        labelled("sel-none", &[]),
+    ] {
+        api.create(&pp, &cm).await.unwrap();
+    }
+    let by = |labels: &str| ListParams::default().labels(labels);
+    let cases = [
+        ("app=web", vec!["sel-web"]),
+        ("app!=web", vec!["sel-api", "sel-none"]),
+        ("app in (web,api)", vec!["sel-api", "sel-web"]),
+        ("app notin (web)", vec!["sel-api", "sel-none"]),
+        ("tier", vec!["sel-web"]),
+        ("!app", vec!["sel-none"]),
+    ];
+    for (selector, want) in cases {
+        let mut got = listed(&api.list(&by(selector)).await.unwrap());
+        got.retain(|n| n.starts_with("sel-"));
+        assert_eq!(got, want, "{selector}");
+    }
+    let named = ListParams::default().fields("metadata.name=sel-api");
+    assert_eq!(listed(&api.list(&named).await.unwrap()), ["sel-api"]);
+}
+
+/// A watch with a selector sees an object enter as ADDED and leave as DELETED.
+pub async fn a_selected_watch_reports_objects_entering_and_leaving(client: Client, ns: &str) {
+    let api: Api<ConfigMap> = Api::namespaced(client, ns);
+    let pp = PostParams::default();
+    let start = api
+        .list(&ListParams::default())
+        .await
+        .unwrap()
+        .metadata
+        .resource_version
+        .unwrap();
+    let wp = WatchParams::default().labels("watched=yes");
+    let mut stream = api.watch(&wp, &start).await.unwrap().boxed();
+
+    let created = api.create(&pp, &labelled("moves", &[])).await.unwrap();
+    let mut inside = created.clone();
+    inside.metadata.labels = Some(BTreeMap::from([("watched".to_owned(), "yes".to_owned())]));
+    let inside = api.replace("moves", &pp, &inside).await.unwrap();
+    let mut changed = inside.clone();
+    changed.data = Some(BTreeMap::from([("key".to_owned(), "y".to_owned())]));
+    let changed = api.replace("moves", &pp, &changed).await.unwrap();
+    let mut outside = changed.clone();
+    outside.metadata.labels = None;
+    api.replace("moves", &pp, &outside).await.unwrap();
+
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        match stream.try_next().await.unwrap() {
+            Some(WatchEvent::Added(_)) => seen.push("ADDED"),
+            Some(WatchEvent::Modified(_)) => seen.push("MODIFIED"),
+            Some(WatchEvent::Deleted(_)) => seen.push("DELETED"),
+            Some(WatchEvent::Bookmark(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(seen, ["ADDED", "MODIFIED", "DELETED"]);
+}
+
+/// `metadata.generation` starts at 1 and counts changes to the desired state,
+/// not metadata or status changes.
+pub async fn generation_counts_spec_changes_only(client: Client, ns: &str) {
+    let api: Api<Widget> = Api::namespaced(client, ns);
+    let pp = PostParams::default();
+    let created = api
+        .create(&pp, &Widget::new("gen", WidgetSpec { size: 1 }))
+        .await
+        .unwrap();
+    assert_eq!(created.metadata.generation, Some(1));
+    let mut relabelled = created.clone();
+    relabelled.metadata.labels = Some(BTreeMap::from([("a".to_owned(), "b".to_owned())]));
+    let relabelled = api.replace("gen", &pp, &relabelled).await.unwrap();
+    assert_eq!(relabelled.metadata.generation, Some(1));
+    let mut resized = relabelled.clone();
+    resized.spec.size = 2;
+    let resized = api.replace("gen", &pp, &resized).await.unwrap();
+    assert_eq!(resized.metadata.generation, Some(2));
+    let mut statused = resized.clone();
+    statused.status = Some(WidgetStatus { ready: true });
+    let statused = api.replace_status("gen", &pp, &statused).await.unwrap();
+    assert_eq!(statused.metadata.generation, Some(2));
+}
+
 /// A cluster-scoped kind is addressed without a namespace; `Namespace` is the
 /// awkward case because its own path shares a prefix with namespaced paths.
 pub async fn cluster_scoped_round_trip(client: Client, name: &str) {

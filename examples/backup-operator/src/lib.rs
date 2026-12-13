@@ -12,5 +12,5 @@ mod scheduler;
 
 pub use controller::{Error, FINALIZER, run};
 pub use crd::{Backup, BackupPhase, BackupSpec, BackupStatus};
-pub use jobs::owned_by;
+pub use jobs::{BACKUP_LABEL, owned_by};
 pub use scheduler::{FakeScheduler, Scheduler, SchedulerError};

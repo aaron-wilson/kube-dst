@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::registry::ResourceType;
 use super::response::{self, ResponseBody};
 use crate::cluster::Cluster;
+use crate::selector::Selection;
 use crate::store::{ObjectKey, Patch, PatchTarget};
 
 type Reply = http::Response<ResponseBody>;
@@ -29,13 +30,19 @@ pub(crate) fn get(cluster: &Cluster, rt: &ResourceType, at: &Addressed<'_>) -> R
     }
 }
 
-pub(crate) fn list(cluster: &Cluster, rt: &ResourceType, namespace: Option<&str>) -> Reply {
+pub(crate) fn list(
+    cluster: &Cluster,
+    rt: &ResourceType,
+    namespace: Option<&str>,
+    selection: &Selection,
+) -> Reply {
     let list = cluster.read(|store| store.list(&rt.gvk, namespace));
+    let items: Vec<&Value> = list.items.iter().filter(|o| selection.matches(o)).collect();
     let body = json!({
         "apiVersion": rt.gvk.api_version(),
         "kind": format!("{}List", rt.gvk.kind),
         "metadata": { "resourceVersion": list.resource_version.to_string() },
-        "items": list.items,
+        "items": items,
     });
     response::json(StatusCode::OK, &body)
 }

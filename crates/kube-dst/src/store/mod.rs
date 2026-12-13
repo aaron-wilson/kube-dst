@@ -93,6 +93,7 @@ impl Store {
         meta::set(&mut obj, "name", &key.name)?;
         meta::set_or_remove(&mut obj, "namespace", namespace)?;
         meta::set(&mut obj, "uid", &names::uid(rng))?;
+        meta::metadata_mut(&mut obj)?.insert("generation".into(), Value::from(1));
         Ok(self.commit(EventKind::Added, key, obj))
     }
 
@@ -140,7 +141,8 @@ impl Store {
             .objects
             .remove(key)
             .ok_or_else(|| StoreError::NotFound(Box::new(key.clone())))?;
-        Ok(self.record(EventKind::Deleted, key.clone(), obj))
+        let previous = Some(obj.clone());
+        Ok(self.record(EventKind::Deleted, key.clone(), obj, previous))
     }
 
     /// Changes after `resource_version` to objects of `gvk`, oldest first.
@@ -159,13 +161,20 @@ impl Store {
     }
 
     fn commit(&mut self, kind: EventKind, key: ObjectKey, obj: Value) -> Value {
-        let obj = self.record(kind, key.clone(), obj);
+        let previous = self.objects.get(&key).cloned();
+        let obj = self.record(kind, key.clone(), obj, previous);
         self.objects.insert(key, obj.clone());
         obj
     }
 
     /// Assigns the next resourceVersion to `obj` and logs the change.
-    fn record(&mut self, kind: EventKind, key: ObjectKey, mut obj: Value) -> Value {
+    fn record(
+        &mut self,
+        kind: EventKind,
+        key: ObjectKey,
+        mut obj: Value,
+        previous: Option<Value>,
+    ) -> Value {
         self.resource_version += 1;
         if let Ok(md) = meta::metadata_mut(&mut obj) {
             md.insert(
@@ -178,6 +187,7 @@ impl Store {
             kind,
             key,
             object: obj.clone(),
+            previous,
         });
         obj
     }

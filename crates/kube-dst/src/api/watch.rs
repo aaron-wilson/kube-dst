@@ -16,7 +16,8 @@ use tokio::time::Instant;
 use super::registry::ResourceType;
 use super::response::{self, ResponseBody};
 use crate::cluster::Cluster;
-use crate::store::{EventKind, Gvk};
+use crate::selector::Selection;
+use crate::store::{EventKind, Gvk, StoreEvent};
 
 /// Server-side watch duration when the client sends no `timeoutSeconds`. Real
 /// servers pick a random value of at least 30 minutes; a fixed one keeps runs
@@ -32,6 +33,7 @@ struct Follow {
     namespace: Option<String>,
     seen: u64,
     pending: VecDeque<Bytes>,
+    selection: Selection,
     deadline: Instant,
 }
 
@@ -40,6 +42,7 @@ pub(crate) fn watch(
     rt: &ResourceType,
     namespace: Option<&str>,
     query: &BTreeMap<String, String>,
+    selection: Selection,
 ) -> Response<ResponseBody> {
     let from = match query.get("resourceVersion").map(String::as_str) {
         None | Some("" | "0") => None,
@@ -67,6 +70,7 @@ pub(crate) fn watch(
                 .list(&rt.gvk, namespace)
                 .items
                 .iter()
+                .filter(|obj| selection.matches(obj))
                 .map(|obj| line(EventKind::Added.wire_name(), obj))
                 .collect();
             if streaming_list {
@@ -82,6 +86,7 @@ pub(crate) fn watch(
         namespace: namespace.map(str::to_owned),
         seen,
         pending,
+        selection,
         deadline: Instant::now() + timeout,
     };
     let frames = stream::unfold(follow, next_frame);
@@ -106,7 +111,8 @@ async fn next_frame(mut f: Follow) -> Option<(Result<Frame<Bytes>, Infallible>, 
         let (lines, version) = f.cluster.read(|store| {
             let lines: Vec<Bytes> = store
                 .events_since(f.seen, &f.gvk, f.namespace.as_deref())
-                .map(|e| line(e.kind.wire_name(), &e.object))
+                .filter_map(|e| as_seen_through(&f.selection, e))
+                .map(|(kind, obj)| line(kind, obj))
                 .collect();
             (lines, store.resource_version())
         });
@@ -121,6 +127,27 @@ async fn next_frame(mut f: Follow) -> Option<(Result<Frame<Bytes>, Infallible>, 
             () = tokio::time::sleep_until(f.deadline) => return None,
         }
     }
+}
+
+/// What a watch with `selection` reports for a change: objects entering the
+/// selection arrive as `ADDED`, objects leaving it as `DELETED`, as on a real
+/// server, and changes entirely outside it are not reported.
+fn as_seen_through<'a>(
+    selection: &Selection,
+    event: &'a StoreEvent,
+) -> Option<(&'static str, &'a Value)> {
+    let was = event
+        .previous
+        .as_ref()
+        .is_some_and(|p| selection.matches(p));
+    let is = event.kind != EventKind::Deleted && selection.matches(&event.object);
+    let kind = match (was, is) {
+        (false, true) => EventKind::Added,
+        (true, true) => EventKind::Modified,
+        (true, false) => EventKind::Deleted,
+        (false, false) => return None,
+    };
+    Some((kind.wire_name(), &event.object))
 }
 
 fn line(kind: &str, object: &Value) -> Bytes {

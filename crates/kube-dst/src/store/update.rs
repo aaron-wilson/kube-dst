@@ -35,6 +35,8 @@ impl Store {
                 if self.serves_status(&key.gvk) {
                     copy_status(&existing, &mut obj);
                 }
+                let generation = generation_after(&existing, &obj);
+                meta::metadata_mut(&mut obj)?.insert("generation".into(), generation.into());
                 obj
             }
             Part::Status => {
@@ -52,6 +54,26 @@ impl Store {
             return Ok(existing);
         }
         Ok(self.commit(EventKind::Modified, key.clone(), next))
+    }
+}
+
+/// `metadata.generation` after a main-resource update: one more than before if
+/// anything outside `metadata` and `status` changed (the spec, in practice),
+/// otherwise unchanged. Clients cannot set it.
+fn generation_after(existing: &Value, next: &Value) -> i64 {
+    let current = existing["metadata"]["generation"].as_i64().unwrap_or(1);
+    let desired = |obj: &Value| -> Vec<(String, Value)> {
+        obj.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| !matches!(k.as_str(), "metadata" | "status" | "apiVersion" | "kind"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    if desired(existing) == desired(next) {
+        current
+    } else {
+        current.saturating_add(1)
     }
 }
 

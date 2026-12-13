@@ -181,7 +181,10 @@ yet.
 | Namespace / name mismatch between URL and body | ✓ | `400 BadRequest`. |
 | Unregistered resource types | ✓ | `404 NotFound`. |
 | `dryRun` | refused | `400 BadRequest` rather than a write that would wrongly persist. |
-| Label and field selectors | refused | `400 BadRequest` rather than returning objects the caller excluded. |
+| Label selectors | ✓ | `=`, `==`, `!=`, `in`, `notin`, exists, `!` not-exists; on list and watch. Set-based `>`/`<` are refused with `400`. |
+| Field selectors | ✓ | `metadata.name` and `metadata.namespace` with `=`, `==`, `!=`; any other field is `400`, as for most kinds on a real server. |
+| Watch with a selector | ✓ | An object that starts matching arrives as `ADDED`, one that stops matching as `DELETED`. |
+| `metadata.generation` | ✓ | 1 on create; +1 when anything outside `metadata` and `status` changes; never on status writes; clients cannot set it. |
 | `creationTimestamp` | ✗ | Not set yet. |
 | Multiple stored versions per kind | ✗ | One version per kind; no conversion. |
 | Watch from a version, or from current state | ✓ | Replayed from the event log, then followed live; ends at `timeoutSeconds`. |
@@ -216,6 +219,12 @@ yet.
 - **Never pick a Kubernetes version in a library.** `k8s-openapi` needs exactly
   one version feature enabled across the whole build. A library that enables one
   collides with the application's choice; enable it only in dev-dependencies.
+- **A selected watch is not a filtered watch.** Dropping events whose object
+  does not match the selector looks right and is wrong: when a label change moves
+  an object out of the selection, the watcher must hear `DELETED`, or its cache
+  keeps an object it should have forgotten. kube-dst keeps the previous state of
+  every changed object in its event log so it can report entering and leaving
+  the selection the way a real server does.
 - **A patch is a replace in disguise.** It is tempting to apply a patch
   straight to the stored object. Doing that skips every rule a replace enforces:
   the `resourceVersion` precondition, server-owned fields, and the status

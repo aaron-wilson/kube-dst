@@ -37,6 +37,8 @@ pub struct StoreEvent {
     pub key: ObjectKey,
     /// The object after the change; for deletions, its final state.
     pub object: Value,
+    /// The object before the change; `None` for creations.
+    pub previous: Option<Value>,
 }
 
 /// Append-only, ordered by strictly increasing resourceVersion.

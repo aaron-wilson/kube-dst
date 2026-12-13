@@ -127,9 +127,25 @@ async fn dry_run_is_refused_rather_than_persisted() {
 }
 
 #[tokio::test]
-async fn selectors_are_refused_rather_than_ignored() {
+async fn label_and_field_selectors_filter_lists() {
+    conformance::label_and_field_selectors_filter_lists(client(), "default").await;
+}
+
+#[tokio::test]
+async fn a_selected_watch_reports_objects_entering_and_leaving() {
+    conformance::a_selected_watch_reports_objects_entering_and_leaving(client(), "default").await;
+}
+
+#[tokio::test]
+async fn generation_counts_spec_changes_only() {
+    conformance::generation_counts_spec_changes_only(client(), "default").await;
+}
+
+#[tokio::test]
+async fn unsupported_field_selectors_are_refused() {
     use kube::api::ListParams;
     let api: kube::Api<ConfigMap> = kube::Api::namespaced(client(), "default");
-    let (code, _) = conformance::api_error(api.list(&ListParams::default().labels("app=x")).await);
+    let lp = ListParams::default().fields("spec.nodeName=a");
+    let (code, _) = conformance::api_error(api.list(&lp).await);
     assert_eq!(code, 400);
 }

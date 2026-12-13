@@ -7,6 +7,15 @@ use kube::{Resource, ResourceExt};
 
 use crate::Backup;
 
+/// Label every Job carries with the name of the Backup it runs, so the
+/// operator can list a Backup's Jobs without reading every Job in the namespace.
+pub const BACKUP_LABEL: &str = "backup.example.com/backup";
+
+/// The label selector matching `backup`'s Jobs.
+pub(crate) fn selector(backup: &Backup) -> String {
+    format!("{BACKUP_LABEL}={}", backup.name_any())
+}
+
 /// The Jobs in `jobs` that `backup` owns.
 pub fn owned_by<'a>(backup: &Backup, jobs: &'a [Job]) -> Vec<&'a Job> {
     let uid = backup.metadata.uid.as_deref();
@@ -43,6 +52,7 @@ pub(crate) fn for_backup(backup: &Backup) -> Job {
             // `409 AlreadyExists`.
             generate_name: Some(format!("{}-", backup.name_any())),
             namespace: backup.namespace(),
+            labels: Some([(BACKUP_LABEL.to_owned(), backup.name_any())].into()),
             owner_references: backup.controller_owner_ref(&()).map(|owner| vec![owner]),
             ..ObjectMeta::default()
         },

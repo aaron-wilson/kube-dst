@@ -74,7 +74,9 @@ async fn reconcile(backup: Arc<Backup>, ctx: Arc<Context>) -> Result<Action, Err
         .await?;
 
     let job_api: Api<Job> = Api::namespaced(ctx.client.clone(), &namespace);
-    let listed = job_api.list(&ListParams::default()).await?;
+    let listed = job_api
+        .list(&ListParams::default().labels(&jobs::selector(&backup)))
+        .await?;
     let owned = jobs::owned_by(&backup, &listed.items);
     let phase = if owned.is_empty() {
         job_api.create(&params, &jobs::for_backup(&backup)).await?;

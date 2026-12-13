@@ -54,22 +54,19 @@ async fn collections_are_scoped_to_their_namespace() {
 }
 
 #[tokio::test]
-async fn an_encoded_selector_is_refused_for_what_it_says() {
+async fn an_encoded_selector_is_decoded_before_use() {
     let api: Api<ConfigMap> = Api::namespaced(client(), "default");
-    let selected = api
-        .list(&ListParams::default().labels("app=x,tier!=web"))
-        .await;
-    match selected {
-        Err(kube::Error::Api(status)) => {
-            assert_eq!(status.code, 400);
-            assert!(
-                status.message.contains("labelSelector"),
-                "{}",
-                status.message
-            );
-        }
-        other => panic!("expected a 400, got {other:?}"),
-    }
+    let mut labelled = config_map("labelled");
+    labelled.metadata.labels = Some(BTreeMap::from([
+        ("app".to_owned(), "x".to_owned()),
+        ("tier".to_owned(), "db".to_owned()),
+    ]));
+    let pp = PostParams::default();
+    api.create(&pp, &labelled).await.unwrap();
+    api.create(&pp, &config_map("plain")).await.unwrap();
+    // Commas, spaces and parentheses all travel percent-encoded.
+    let lp = ListParams::default().labels("app=x,tier in (db, cache)");
+    assert_eq!(names(&api.list(&lp).await.unwrap().items), ["labelled"]);
 }
 
 #[tokio::test]
