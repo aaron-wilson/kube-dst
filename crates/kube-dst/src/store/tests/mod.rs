@@ -1,3 +1,4 @@
+mod lifecycle;
 mod status;
 
 use rand_chacha::ChaCha8Rng;

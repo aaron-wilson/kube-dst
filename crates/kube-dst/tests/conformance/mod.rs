@@ -366,6 +366,39 @@ pub async fn generation_counts_spec_changes_only(client: Client, ns: &str) {
     assert_eq!(statused.metadata.generation, Some(2));
 }
 
+/// An object with a finalizer survives DELETE, marked, until the finalizer
+/// is removed; DELETE preconditions are honored.
+pub async fn finalizers_and_delete_preconditions(client: Client, ns: &str) {
+    let api: Api<ConfigMap> = Api::namespaced(client, ns);
+    let pp = PostParams::default();
+    let mut held = config_map("held", "x");
+    held.metadata.finalizers = Some(vec!["example.com/hold".to_owned()]);
+    let created = api.create(&pp, &held).await.unwrap();
+
+    let stale = DeleteParams {
+        preconditions: Some(kube::api::Preconditions {
+            resource_version: Some("1".to_owned()),
+            uid: None,
+        }),
+        ..DeleteParams::default()
+    };
+    if created.metadata.resource_version.as_deref() != Some("1") {
+        let (code, _) = api_error(api.delete("held", &stale).await);
+        assert_eq!(code, 409);
+    }
+
+    api.delete("held", &DeleteParams::default()).await.unwrap();
+    let marked = api.get("held").await.unwrap();
+    assert!(marked.metadata.deletion_timestamp.is_some());
+
+    let release = serde_json::json!({ "metadata": { "finalizers": null } });
+    api.patch("held", &PatchParams::default(), &Patch::Merge(&release))
+        .await
+        .unwrap();
+    let (code, _) = api_error(api.get("held").await);
+    assert_eq!(code, 404);
+}
+
 /// A cluster-scoped kind is addressed without a namespace; `Namespace` is the
 /// awkward case because its own path shares a prefix with namespaced paths.
 pub async fn cluster_scoped_round_trip(client: Client, name: &str) {

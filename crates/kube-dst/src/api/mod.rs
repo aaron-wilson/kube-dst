@@ -139,7 +139,7 @@ impl ApiServer {
             (&Method::PATCH, Some(at)) => {
                 handlers::patch(cluster, rt, &at, content_type, &body, PatchTarget::Main)
             }
-            (&Method::DELETE, Some(at)) => handlers::delete(cluster, rt, &at),
+            (&Method::DELETE, Some(at)) => handlers::delete(cluster, rt, &at, &body),
             _ => response::method_not_allowed(),
         }
     }

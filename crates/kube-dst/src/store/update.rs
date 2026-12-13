@@ -2,11 +2,12 @@
 
 use serde_json::Value;
 
+use super::lifecycle::{finalizers, terminating};
 use super::validate::{check_update, stamp_type};
 use super::{EventKind, ObjectKey, Store, StoreError, meta};
 
 /// Fields the server owns: kept from the stored object on every replace.
-const SERVER_OWNED_FIELDS: [&str; 2] = ["uid", "creationTimestamp"];
+const SERVER_OWNED_FIELDS: [&str; 3] = ["uid", "creationTimestamp", "deletionTimestamp"];
 
 /// Which half of an object an update may change.
 #[derive(Clone, Copy)]
@@ -35,6 +36,14 @@ impl Store {
                 if self.serves_status(&key.gvk) {
                     copy_status(&existing, &mut obj);
                 }
+                if terminating(&existing) {
+                    let before = finalizers(&existing);
+                    if finalizers(&obj).iter().any(|f| !before.contains(f)) {
+                        return Err(StoreError::Invalid(
+                            "metadata.finalizers: Forbidden: no new finalizers can be added if the object is being deleted".into(),
+                        ));
+                    }
+                }
                 let generation = generation_after(&existing, &obj);
                 meta::metadata_mut(&mut obj)?.insert("generation".into(), generation.into());
                 obj
@@ -53,7 +62,14 @@ impl Store {
         if next == existing {
             return Ok(existing);
         }
-        Ok(self.commit(EventKind::Modified, key.clone(), next))
+        let done = terminating(&next) && finalizers(&next).is_empty();
+        let stored = self.commit(EventKind::Modified, key.clone(), next);
+        if done {
+            // The last finalizer is gone: the deletion that was waiting for it
+            // completes now.
+            return self.remove(key);
+        }
+        Ok(stored)
     }
 }
 

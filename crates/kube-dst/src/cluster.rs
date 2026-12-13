@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::store::Store;
 
@@ -36,6 +37,8 @@ struct Shared {
     /// wake-up order would differ between runs of one seed.
     changes: Notify,
     observers: Mutex<Vec<Arc<dyn StoreObserver>>>,
+    /// When the cluster was created; timestamps count virtual time from here.
+    born: Instant,
 }
 
 struct State {
@@ -54,6 +57,7 @@ impl Cluster {
                 }),
                 changes: Notify::new(),
                 observers: Mutex::new(Vec::new()),
+                born: Instant::now(),
             }),
         }
     }
@@ -69,6 +73,7 @@ impl Cluster {
     pub fn with<R>(&self, f: impl FnOnce(&mut Store, &mut ChaCha8Rng) -> R) -> R {
         let mut state = lock(&self.shared.state);
         let State { store, rng } = &mut *state;
+        store.set_clock(self.shared.born.elapsed().as_secs());
         let before = store.resource_version();
         let result = f(store, rng);
         let changed = store.resource_version() != before;

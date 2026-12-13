@@ -7,7 +7,7 @@ use super::registry::ResourceType;
 use super::response::{self, ResponseBody};
 use crate::cluster::Cluster;
 use crate::selector::Selection;
-use crate::store::{ObjectKey, Patch, PatchTarget};
+use crate::store::{DeleteOptions, ObjectKey, Patch, PatchTarget, Propagation};
 
 type Reply = http::Response<ResponseBody>;
 
@@ -147,11 +147,46 @@ pub(crate) fn patch(
     }
 }
 
-pub(crate) fn delete(cluster: &Cluster, rt: &ResourceType, at: &Addressed<'_>) -> Reply {
-    match cluster.with(|store, _| store.delete(&at.key(rt))) {
+pub(crate) fn delete(
+    cluster: &Cluster,
+    rt: &ResourceType,
+    at: &Addressed<'_>,
+    body: &[u8],
+) -> Reply {
+    let options = match delete_options(body) {
+        Ok(options) => options,
+        Err(message) => return response::bad_request(&message),
+    };
+    match cluster.with(|store, _| store.delete_with(&at.key(rt), &options)) {
         Ok(obj) => response::json(StatusCode::OK, &obj),
         Err(err) => response::store_error(rt, &err),
     }
+}
+
+/// Reads a `DeleteOptions` body; an empty body means the defaults.
+fn delete_options(body: &[u8]) -> Result<DeleteOptions, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(DeleteOptions::default());
+    }
+    let doc = parse(body)?;
+    if doc["dryRun"]
+        .as_array()
+        .is_some_and(|runs| !runs.is_empty())
+    {
+        return Err("dryRun is not supported by the simulator".to_owned());
+    }
+    let propagation = match doc["propagationPolicy"].as_str() {
+        None | Some("Background") => Propagation::Background,
+        Some("Foreground") => Propagation::Foreground,
+        Some("Orphan") => Propagation::Orphan,
+        Some(other) => return Err(format!("unsupported propagationPolicy {other:?}")),
+    };
+    let pre = &doc["preconditions"];
+    Ok(DeleteOptions {
+        uid: pre["uid"].as_str().map(str::to_owned),
+        resource_version: pre["resourceVersion"].as_str().map(str::to_owned),
+        propagation,
+    })
 }
 
 fn parse(body: &[u8]) -> Result<Value, String> {

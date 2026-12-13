@@ -88,6 +88,11 @@ async fn strategic_merge_patch_is_refused() {
 }
 
 #[tokio::test]
+async fn finalizers_and_delete_preconditions() {
+    conformance::finalizers_and_delete_preconditions(client(), "default").await;
+}
+
+#[tokio::test]
 async fn cluster_scoped_round_trip() {
     conformance::cluster_scoped_round_trip(client(), "kube-dst-conformance").await;
 }

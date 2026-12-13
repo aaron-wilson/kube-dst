@@ -185,7 +185,10 @@ yet.
 | Field selectors | ✓ | `metadata.name` and `metadata.namespace` with `=`, `==`, `!=`; any other field is `400`, as for most kinds on a real server. |
 | Watch with a selector | ✓ | An object that starts matching arrives as `ADDED`, one that stops matching as `DELETED`. |
 | `metadata.generation` | ✓ | 1 on create; +1 when anything outside `metadata` and `status` changes; never on status writes; clients cannot set it. |
-| `creationTimestamp` | ✗ | Not set yet. |
+| `creationTimestamp`, `deletionTimestamp` | ✓ | Virtual time from a fixed epoch (2026-01-01T00:00:00Z), so replays agree; server-owned. |
+| Finalizers | ✓ | DELETE marks the object (`deletionTimestamp`, generation +1); removing the last finalizer deletes it; no finalizers may be added while terminating. |
+| ownerReference garbage collection | ✓ | Background, Foreground and Orphan. Dependents with no other living owner are deleted in the same step as their owner, recursively; a real cluster's collector does this asynchronously, seconds later. |
+| DELETE preconditions | ✓ | `uid` and `resourceVersion`; a mismatch is `409 Conflict`. `gracePeriodSeconds` is ignored. |
 | Multiple stored versions per kind | ✗ | One version per kind; no conversion. |
 | Watch from a version, or from current state | ✓ | Replayed from the event log, then followed live; ends at `timeoutSeconds`. |
 | Streaming lists (`sendInitialEvents`) | ✓ | Initial `ADDED` events, then the initial-events-end bookmark. |
@@ -200,7 +203,6 @@ yet.
 | Strategic merge patch | refused | `415 UnsupportedMediaType`. A real server refuses it for custom resources but accepts it for built-in kinds. |
 | Query parameters | ✓ | Form-decoded (`%XX`, `+` as space), as kube-client encodes them. |
 | Namespaces must exist before objects are created in them | ✗ | Any namespace is accepted; `Namespace` objects are not consulted. |
-| DELETE preconditions and `propagationPolicy` | ✗ | The request body is ignored; the object is removed at once. |
 | Admission webhooks, RBAC, schema validation | ✗ | Out of scope. |
 
 ## Traps

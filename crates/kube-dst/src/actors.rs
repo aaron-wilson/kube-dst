@@ -56,6 +56,18 @@ impl ActorContext {
     }
 }
 
+impl ActorContext {
+    /// Deletes object `name` of type `K` from ground truth, as `kubectl delete`
+    /// would: an object with finalizers is only marked for deletion.
+    pub fn delete<K>(&self, namespace: Option<&str>, name: &str) -> Result<Value, StoreError>
+    where
+        K: Resource<DynamicType = ()>,
+    {
+        let key = ObjectKey::new(&gvk_of::<K>(), namespace, name);
+        self.cluster.with(|store, _| store.delete(&key))
+    }
+}
+
 /// An actor from a name and an async function, for one-off scripts.
 pub fn from_fn<F>(name: &str, behavior: F) -> impl Actor + use<F>
 where
@@ -97,6 +109,24 @@ where
             match ctx.create(&object) {
                 Ok(_) => ctx.event("created", &gvk_of::<K>().kind),
                 Err(error) => ctx.event("create failed", &error.to_string()),
+            }
+        })
+    })
+}
+
+/// Deletes object `name` of type `K` once, after `delay`.
+pub fn delete_after<K>(delay: Duration, namespace: Option<&str>, name: &str) -> impl Actor + use<K>
+where
+    K: Resource<DynamicType = ()> + Send + Sync + 'static,
+{
+    let (namespace, name) = (namespace.map(str::to_owned), name.to_owned());
+    from_fn(&format!("delete-{name}"), move |ctx| {
+        let (namespace, name) = (namespace.clone(), name.clone());
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            match ctx.delete::<K>(namespace.as_deref(), &name) {
+                Ok(_) => ctx.event("deleted", &name),
+                Err(error) => ctx.event("delete failed", &error.to_string()),
             }
         })
     })

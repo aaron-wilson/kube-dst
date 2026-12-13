@@ -2,8 +2,6 @@
 //! is registered, and follows its Job to completion; and a run replays exactly
 //! from its seed.
 //!
-//! Deleting a Backup is not exercised here: the simulator does not yet hold a
-//! deleted object back while it has finalizers.
 
 // Shared helpers here are assertions; a panic is the failure report.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -81,6 +79,23 @@ fn each_backup_gets_its_own_job_and_registration() {
         }
     });
     assert_eq!(scheduler.registrations().len(), 2);
+}
+
+#[test]
+fn a_deleted_backup_is_unregistered_and_its_job_collected() {
+    let scheduler = Arc::new(FakeScheduler::default());
+    let report = world(&scheduler, &["nightly"])
+        .actor(actors::delete_after::<Backup>(
+            Duration::from_secs(20),
+            Some("default"),
+            "nightly",
+        ))
+        .run();
+    report.inspect(|world| {
+        assert!(world.list::<Backup>().is_empty());
+        assert!(world.list::<Job>().is_empty(), "owned Jobs are collected");
+    });
+    assert!(scheduler.registrations().is_empty());
 }
 
 /// A run must replay exactly from its seed. Repeated, because nondeterminism

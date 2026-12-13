@@ -4,9 +4,11 @@
 //! Objects are kept as JSON so any registered kind, built-in or custom, is stored
 //! the same way. Keys are ordered, so iteration and listing are deterministic.
 
+mod clock;
 mod error;
 mod events;
 mod key;
+mod lifecycle;
 mod meta;
 mod names;
 mod patch;
@@ -18,6 +20,7 @@ mod validate;
 pub use error::StoreError;
 pub use events::{EventKind, StoreEvent};
 pub use key::{Gvk, ObjectKey};
+pub use lifecycle::{DeleteOptions, Propagation};
 pub use patch::{Patch, PatchTarget};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,12 +48,20 @@ pub struct Store {
     events: EventLog,
     /// Kinds whose `status` is written only through the status subresource.
     status_kinds: BTreeSet<Gvk>,
+    /// Virtual seconds since the simulation epoch, for timestamps.
+    now: u64,
 }
 
 impl Store {
     /// An empty store at resourceVersion 0.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the clock used for `creationTimestamp` and `deletionTimestamp`,
+    /// in virtual seconds since the simulation epoch.
+    pub fn set_clock(&mut self, seconds: u64) {
+        self.now = seconds;
     }
 
     /// The resourceVersion of the most recent mutation.
@@ -93,6 +104,8 @@ impl Store {
         meta::set(&mut obj, "name", &key.name)?;
         meta::set_or_remove(&mut obj, "namespace", namespace)?;
         meta::set(&mut obj, "uid", &names::uid(rng))?;
+        meta::set(&mut obj, "creationTimestamp", &clock::rfc3339(self.now))?;
+        meta::set_or_remove(&mut obj, "deletionTimestamp", None)?;
         meta::metadata_mut(&mut obj)?.insert("generation".into(), Value::from(1));
         Ok(self.commit(EventKind::Added, key, obj))
     }
@@ -132,17 +145,6 @@ impl Store {
     /// and ignoring every other field apart from the preconditions.
     pub fn replace_status(&mut self, key: &ObjectKey, obj: Value) -> Result<Value, StoreError> {
         self.update(key, obj, Part::Status)
-    }
-
-    /// Deletes an object, returning its final state stamped with the
-    /// resourceVersion of the deletion.
-    pub fn delete(&mut self, key: &ObjectKey) -> Result<Value, StoreError> {
-        let obj = self
-            .objects
-            .remove(key)
-            .ok_or_else(|| StoreError::NotFound(Box::new(key.clone())))?;
-        let previous = Some(obj.clone());
-        Ok(self.record(EventKind::Deleted, key.clone(), obj, previous))
     }
 
     /// Changes after `resource_version` to objects of `gvk`, oldest first.
