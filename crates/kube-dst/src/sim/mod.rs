@@ -15,6 +15,7 @@ use kube::core::{CustomResourceExt, Resource};
 
 use crate::actors::Actor;
 use crate::api::{Registry, ScopeKind};
+use crate::external::ExternalService;
 use crate::faults::Faults;
 use crate::invariants::Check;
 use crate::world::World;
@@ -33,6 +34,10 @@ impl Sim {
             controllers: Vec::new(),
             actors: Vec::new(),
             always: Vec::new(),
+            eventually: Vec::new(),
+            externals: Vec::new(),
+            quiet_for: Duration::from_secs(5),
+            settle_within: Duration::from_secs(120),
             faults: Faults::default(),
             seed: 0,
             duration: Duration::from_secs(60),
@@ -49,6 +54,10 @@ pub struct SimBuilder {
     pub(crate) controllers: Vec<(String, Factory)>,
     pub(crate) actors: Vec<Arc<dyn Actor>>,
     pub(crate) always: Vec<(String, Check)>,
+    pub(crate) eventually: Vec<(String, Check)>,
+    pub(crate) externals: Vec<(String, Arc<dyn ExternalService>)>,
+    pub(crate) quiet_for: Duration,
+    pub(crate) settle_within: Duration,
     pub(crate) faults: Faults,
     pub(crate) seed: u64,
     pub(crate) duration: Duration,
@@ -61,6 +70,8 @@ impl std::fmt::Debug for SimBuilder {
             .field("controllers", &self.controllers.len())
             .field("actors", &self.actors.len())
             .field("always", &self.always.len())
+            .field("eventually", &self.eventually.len())
+            .field("externals", &self.externals.len())
             .field("seed", &self.seed)
             .field("duration", &self.duration)
             .finish_non_exhaustive()
@@ -134,13 +145,40 @@ impl SimBuilder {
         self
     }
 
+    /// An invariant that must hold once the world has settled: after the faulty
+    /// phase, with faults off, when nothing has happened for a while.
+    pub fn eventually(
+        mut self,
+        name: &str,
+        check: impl Fn(&World<'_>) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.eventually.push((name.to_owned(), Arc::new(check)));
+        self
+    }
+
+    /// Makes an external service's state visible to invariants as
+    /// `World::external(name)`. It is reset at the start of every run.
+    pub fn external(mut self, name: &str, service: Arc<dyn ExternalService>) -> Self {
+        self.externals.push((name.to_owned(), service));
+        self
+    }
+
+    /// How long nothing may happen before the world counts as settled, and the
+    /// most virtual time the calm phase may take. Defaults: 5 s and 120 s.
+    pub fn settle(mut self, quiet_for: Duration, within: Duration) -> Self {
+        self.quiet_for = quiet_for;
+        self.settle_within = within;
+        self
+    }
+
     /// The seed that decides every random choice. Defaults to 0.
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
     }
 
-    /// How much virtual time a run lasts. Defaults to 60 seconds.
+    /// How long the faulty phase of a run lasts, in virtual time. Defaults to
+    /// 60 seconds. The calm phase follows it.
     pub fn run_for(mut self, duration: Duration) -> Self {
         self.duration = duration;
         self

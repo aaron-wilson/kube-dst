@@ -1,7 +1,7 @@
-//! The operator under the simulator with no faults: each Backup gets one Job,
-//! is registered, and follows its Job to completion; and a run replays exactly
-//! from its seed.
-//!
+//! The operator under the simulator: each Backup gets one Job, is registered,
+//! follows its Job to completion and is cleaned up when deleted; faults delay
+//! it but must not break it; the two planted bugs surface from real seeds; and
+//! a run replays exactly from its seed.
 
 // Shared helpers here are assertions; a panic is the failure report.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -12,7 +12,21 @@ use std::time::Duration;
 use backup_operator::{Backup, BackupPhase, BackupSpec, FINALIZER, FakeScheduler, owned_by, run};
 use k8s_openapi::api::batch::v1::Job;
 use kube::ResourceExt;
-use kube_dst::{Faults, Sim, SimBuilder, World, actors};
+use kube_dst::{ExternalService, Faults, Sim, SimBuilder, World, actors};
+use serde_json::Value;
+
+/// Shows the fake scheduler's registrations to invariants.
+struct SchedulerState(Arc<FakeScheduler>);
+
+impl ExternalService for SchedulerState {
+    fn state(&self) -> Value {
+        serde_json::to_value(self.0.registrations()).unwrap_or_default()
+    }
+
+    fn reset(&self) {
+        self.0.clear();
+    }
+}
 
 fn backup(name: &str) -> Backup {
     let mut backup = Backup::new(
@@ -25,6 +39,14 @@ fn backup(name: &str) -> Backup {
     backup
 }
 
+fn registrations(world: &World<'_>) -> Vec<String> {
+    let state = world.external("scheduler").unwrap_or_default();
+    state
+        .as_object()
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
 fn at_most_one_job_per_backup(world: &World<'_>) -> bool {
     let jobs = world.list::<Job>();
     world
@@ -33,19 +55,56 @@ fn at_most_one_job_per_backup(world: &World<'_>) -> bool {
         .all(|b| owned_by(b, &jobs).len() <= 1)
 }
 
+fn no_registration_outlives_its_backup(world: &World<'_>) -> bool {
+    let backups: Vec<String> = world
+        .list::<Backup>()
+        .iter()
+        .map(|b| format!("{}/{}", b.namespace().unwrap_or_default(), b.name_any()))
+        .collect();
+    registrations(world).iter().all(|r| backups.contains(r))
+}
+
+fn every_backup_is_registered_and_done(world: &World<'_>) -> bool {
+    let registered = registrations(world);
+    world.list::<Backup>().iter().all(|b| {
+        let key = format!("{}/{}", b.namespace().unwrap_or_default(), b.name_any());
+        let phase = b.status.as_ref().and_then(|s| s.phase);
+        registered.contains(&key) && phase == Some(BackupPhase::Done)
+    })
+}
+
 fn world(scheduler: &Arc<FakeScheduler>, backups: &[&str]) -> SimBuilder {
-    let scheduler = Arc::clone(scheduler);
+    let controller_scheduler = Arc::clone(scheduler);
     let mut sim = Sim::builder()
         .crd::<Backup>()
         .resource_with_status::<Job>()
-        .controller("backup", move |client| run(client, scheduler.clone()))
+        .controller("backup", move |client| {
+            run(client, controller_scheduler.clone())
+        })
+        .external("scheduler", Arc::new(SchedulerState(Arc::clone(scheduler))))
         .actor(actors::job_completer(Duration::from_secs(2)))
         .always("at most one Job per Backup", at_most_one_job_per_backup)
+        .eventually(
+            "no registration outlives its Backup",
+            no_registration_outlives_its_backup,
+        )
+        .eventually(
+            "every Backup is registered and done",
+            every_backup_is_registered_and_done,
+        )
         .run_for(Duration::from_secs(60));
     for name in backups {
         sim = sim.actor(actors::create(backup(name)));
     }
     sim
+}
+
+fn deleted_after_20s(sim: SimBuilder) -> SimBuilder {
+    sim.actor(actors::delete_after::<Backup>(
+        Duration::from_secs(20),
+        Some("default"),
+        "nightly",
+    ))
 }
 
 #[test]
@@ -54,11 +113,8 @@ fn a_backup_gets_one_job_is_registered_and_completes() {
     let report = world(&scheduler, &["nightly"]).run();
     report.inspect(|world| {
         let nightly = world.get::<Backup>(Some("default"), "nightly").unwrap();
-        let phase = nightly.status.as_ref().and_then(|s| s.phase);
-        assert_eq!(phase, Some(BackupPhase::Done));
         assert!(nightly.finalizers().iter().any(|f| f == FINALIZER));
-        let jobs = world.list::<Job>();
-        assert_eq!(owned_by(&nightly, &jobs).len(), 1);
+        assert_eq!(owned_by(&nightly, &world.list::<Job>()).len(), 1);
     });
     let registered = scheduler.registrations();
     assert_eq!(
@@ -71,26 +127,14 @@ fn a_backup_gets_one_job_is_registered_and_completes() {
 fn each_backup_gets_its_own_job_and_registration() {
     let scheduler = Arc::new(FakeScheduler::default());
     let report = world(&scheduler, &["nightly", "weekly"]).run();
-    report.inspect(|world| {
-        assert_eq!(world.list::<Job>().len(), 2);
-        for backup in world.list::<Backup>() {
-            let phase = backup.status.as_ref().and_then(|s| s.phase);
-            assert_eq!(phase, Some(BackupPhase::Done), "{}", backup.name_any());
-        }
-    });
+    report.inspect(|world| assert_eq!(world.list::<Job>().len(), 2));
     assert_eq!(scheduler.registrations().len(), 2);
 }
 
 #[test]
 fn a_deleted_backup_is_unregistered_and_its_job_collected() {
     let scheduler = Arc::new(FakeScheduler::default());
-    let report = world(&scheduler, &["nightly"])
-        .actor(actors::delete_after::<Backup>(
-            Duration::from_secs(20),
-            Some("default"),
-            "nightly",
-        ))
-        .run();
+    let report = deleted_after_20s(world(&scheduler, &["nightly"])).run();
     report.inspect(|world| {
         assert!(world.list::<Backup>().is_empty());
         assert!(world.list::<Job>().is_empty(), "owned Jobs are collected");
@@ -99,7 +143,7 @@ fn a_deleted_backup_is_unregistered_and_its_job_collected() {
 }
 
 /// Injected conflicts, throttling and server errors only delay the operator:
-/// it retries, and every Backup still gets exactly one Job and completes.
+/// once they stop, every invariant holds.
 #[test]
 fn injected_write_errors_are_retried_through() {
     let faults = Faults::default()
@@ -119,12 +163,6 @@ fn injected_write_errors_are_retried_through() {
             .iter()
             .filter(|l| l.contains("\"fault\""))
             .count();
-        report.inspect(|world| {
-            for backup in world.list::<Backup>() {
-                let phase = backup.status.as_ref().and_then(|s| s.phase);
-                assert_eq!(phase, Some(BackupPhase::Done), "seed {seed}");
-            }
-        });
     }
     assert!(injected > 20, "only {injected} faults injected");
 }
@@ -157,26 +195,18 @@ fn stale_reads_expose_the_planted_duplicate_job_bug() {
 #[test]
 fn a_crash_while_releasing_exposes_the_planted_leaked_registration() {
     let scheduler = Arc::new(FakeScheduler::default());
-    let report = world(&scheduler, &["nightly"])
-        .actor(actors::delete_after::<Backup>(
-            Duration::from_secs(20),
-            Some("default"),
-            "nightly",
-        ))
+    let failure = deleted_after_20s(world(&scheduler, &["nightly"]))
         .faults(Faults::default().crash_restarts(0.05))
         .seed(0x1)
-        .run();
-    assert!(report.inspect(|world| world.list::<Backup>().is_empty()));
-    assert!(
-        scheduler.registrations().contains_key("default/nightly"),
-        "the registration outlived its Backup"
-    );
-    let crash = report
+        .try_run()
+        .unwrap_err();
+    assert_eq!(failure.invariant, "no registration outlives its Backup");
+    let crash = failure
         .trace
         .iter()
         .position(|l| l.contains("crash before the response was seen"))
         .unwrap();
-    assert!(report.trace[crash - 1].contains("PUT /apis/backup.example.com"));
+    assert!(failure.trace[crash - 1].contains("PUT /apis/backup.example.com"));
 }
 
 fn stale_world_faults() -> Faults {
@@ -194,7 +224,11 @@ fn the_same_seed_replays_the_identical_trace() {
     for backups in [&["nightly"][..], &["nightly", "weekly"]] {
         let trace = |seed| {
             let scheduler = Arc::new(FakeScheduler::default());
-            world(&scheduler, backups).seed(seed).run().trace
+            world(&scheduler, backups)
+                .faults(stale_world_faults().crash_restarts(0.02))
+                .seed(seed)
+                .try_run()
+                .map_or_else(|failure| failure.trace, |report| report.trace)
         };
         let first = trace(7);
         assert!(first.len() > 10);

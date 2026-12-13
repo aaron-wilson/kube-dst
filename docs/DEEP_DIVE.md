@@ -114,6 +114,22 @@ Sim::builder()
     .run();
 ```
 
+A run has two phases. In the first, faults are on for a fixed span of virtual
+time and `always` invariants are checked after every change. In the second,
+every fault but latency is off, and the run waits until the world settles:
+nothing (no request, no change, no actor event) for five virtual seconds. Then
+the `eventually` invariants are judged once, on that settled state. Safety
+("never two Jobs") belongs in `always`; progress ("every Backup completes",
+"no registration outlives its Backup") belongs in `eventually`, because a
+correct controller may legitimately be mid-way through its work when a fault
+hits. A world that never settles is reported as such.
+
+Controllers often depend on services outside the cluster. Their fakes are the
+user's, but the simulator needs to see their state: a fake registered as an
+`ExternalService` appears in the `World` next to the cluster's objects, so an
+invariant can say "every registration belongs to a Backup that still exists".
+Each run starts by resetting it, so one fake serves many seeds.
+
 Actors write to ground truth directly rather than through the API, so the
 simulated user, the stand-in kubelet and later the chaos monkey are never the
 ones the faults are aimed at. Invariants see a `World`, a typed read-only view of

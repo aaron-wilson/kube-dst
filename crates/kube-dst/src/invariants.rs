@@ -6,6 +6,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::cluster::StoreObserver;
+use crate::external::Externals;
 use crate::store::Store;
 use crate::trace::Trace;
 use crate::world::World;
@@ -27,15 +28,17 @@ pub(crate) struct Broken {
 /// state the change produced and nothing later.
 pub(crate) struct Checker {
     always: Vec<(String, Check)>,
+    externals: Externals,
     trace: Trace,
     broken: Mutex<Option<Broken>>,
     alarm: Notify,
 }
 
 impl Checker {
-    pub(crate) fn new(always: Vec<(String, Check)>, trace: Trace) -> Self {
+    pub(crate) fn new(always: Vec<(String, Check)>, externals: Externals, trace: Trace) -> Self {
         Self {
             always,
+            externals,
             trace,
             broken: Mutex::new(None),
             alarm: Notify::new(),
@@ -67,12 +70,30 @@ impl StoreObserver for Checker {
         if self.broken().is_some() {
             return;
         }
-        let world = World::new(store);
+        let world = World::with_externals(store, &self.externals);
         let Some((name, _)) = self.always.iter().find(|(_, check)| !check(&world)) else {
             return;
         };
+        self.record(name, store);
+    }
+}
+
+impl Checker {
+    /// Judges `eventually` invariants once the world has settled; the first
+    /// that fails is recorded like a broken `always` invariant.
+    pub(crate) fn settle(&self, eventually: &[(String, Check)], store: &Store) {
+        if self.broken().is_some() {
+            return;
+        }
+        let world = World::with_externals(store, &self.externals);
+        if let Some((name, _)) = eventually.iter().find(|(_, check)| !check(&world)) {
+            self.record(name, store);
+        }
+    }
+
+    fn record(&self, name: &str, store: &Store) {
         let broken = Broken {
-            name: name.clone(),
+            name: name.to_owned(),
             step: store.resource_version(),
             t_ms: self.trace.elapsed_ms(),
         };

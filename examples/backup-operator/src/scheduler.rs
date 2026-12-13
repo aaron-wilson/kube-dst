@@ -36,6 +36,11 @@ impl FakeScheduler {
         self.lock().clone()
     }
 
+    /// Forgets every registration.
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
         // The map is only ever inserted into or removed from, so a poisoned
         // lock still guards a consistent map.
