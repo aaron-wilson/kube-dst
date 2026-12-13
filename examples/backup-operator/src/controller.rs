@@ -11,7 +11,7 @@ use kube::runtime::watcher;
 use kube::{Api, Client, ResourceExt};
 
 use crate::scheduler::{Scheduler, SchedulerError};
-use crate::{Backup, BackupPhase, BackupStatus, jobs};
+use crate::{Backup, BackupPhase, BackupStatus, PlantedBugs, jobs};
 
 /// Held on every Backup so the operator can unregister it before it disappears.
 pub const FINALIZER: &str = "backup.example.com/unregister";
@@ -35,13 +35,23 @@ pub enum Error {
 struct Context {
     client: Client,
     scheduler: Arc<dyn Scheduler>,
+    bugs: PlantedBugs,
 }
 
 /// Runs the operator until the client's connection ends.
 pub async fn run(client: Client, scheduler: Arc<dyn Scheduler>) {
+    run_with(client, scheduler, PlantedBugs::none()).await;
+}
+
+/// Runs the operator with some of its old bugs put back.
+pub async fn run_with(client: Client, scheduler: Arc<dyn Scheduler>, bugs: PlantedBugs) {
     let backups: Api<Backup> = Api::all(client.clone());
     let owned_jobs: Api<Job> = Api::all(client.clone());
-    let context = Arc::new(Context { client, scheduler });
+    let context = Arc::new(Context {
+        client,
+        scheduler,
+        bugs,
+    });
     Controller::new(backups, watcher::Config::default())
         .owns(owned_jobs, watcher::Config::default())
         .run(reconcile, retry, context)
@@ -74,20 +84,22 @@ async fn reconcile(backup: Arc<Backup>, ctx: Arc<Context>) -> Result<Action, Err
         .await?;
 
     let job_api: Api<Job> = Api::namespaced(ctx.client.clone(), &namespace);
-    // `match_any` lets the API server answer from its cache instead of etcd,
-    // a common way to keep an operator's load down. The answer may be stale.
-    let lookup = ListParams::default()
-        .labels(&jobs::selector(&backup))
-        .match_any();
-    let listed = job_api.list(&lookup).await?;
-    let owned = jobs::owned_by(&backup, &listed.items);
-    let phase = if owned.is_empty() {
-        job_api.create(&params, &jobs::for_backup(&backup)).await?;
-        BackupPhase::Running
-    } else if owned.iter().any(|job| jobs::succeeded(job)) {
-        BackupPhase::Done
-    } else {
-        BackupPhase::Running
+    let phase = match current_job(&backup, &job_api, ctx.bugs.duplicate_job).await? {
+        Some(job) if jobs::succeeded(&job) => BackupPhase::Done,
+        Some(_) => BackupPhase::Running,
+        None => {
+            let job = jobs::for_backup(&backup, ctx.bugs.duplicate_job);
+            match job_api.create(&params, &job).await {
+                Ok(_) => {}
+                // Created by a run of this reconcile that did not live to
+                // see the answer. Look again soon rather than guess its state.
+                Err(kube::Error::Api(status)) if status.code == 409 => {
+                    return Ok(Action::requeue(RETRY_AFTER));
+                }
+                Err(error) => return Err(error.into()),
+            }
+            BackupPhase::Running
+        }
     };
 
     if backup.status.as_ref().and_then(|s| s.phase) != Some(phase) {
@@ -96,6 +108,28 @@ async fn reconcile(backup: Arc<Backup>, ctx: Arc<Context>) -> Result<Action, Err
         backups.replace_status(&name, &params, &observed).await?;
     }
     Ok(Action::await_change())
+}
+
+/// The Backup's Job. The fixed operator reads it by its fixed name with a
+/// consistent read. The planted duplicate-Job variant lists Jobs with
+/// `match_any`, which lets the API server answer from its cache to save load,
+/// and the answer may be stale.
+async fn current_job(
+    backup: &Backup,
+    job_api: &Api<Job>,
+    from_cache: bool,
+) -> Result<Option<Job>, Error> {
+    if !from_cache {
+        return Ok(job_api.get_opt(&jobs::name_for(backup)).await?);
+    }
+    let lookup = ListParams::default()
+        .labels(&jobs::selector(backup))
+        .match_any();
+    let listed = job_api.list(&lookup).await?;
+    Ok(jobs::owned_by(backup, &listed.items)
+        .into_iter()
+        .next()
+        .cloned())
 }
 
 /// Lets a deleted Backup go: drop the finalizer and the scheduler registration.
@@ -108,16 +142,19 @@ async fn release(
     if !backup.finalizers().iter().any(|f| f == FINALIZER) {
         return Ok(Action::await_change());
     }
-    // Deliberate bug: the finalizer goes first, which lets the API server delete
-    // the Backup before the registration is removed. A crash between the two
-    // calls leaves nothing to reconcile and the registration leaks forever.
-    // Unregistering first (it is idempotent) and removing the finalizer last
-    // closes the window.
+    // Unregister first: it is idempotent, so a crash before the finalizer is
+    // dropped just means doing it again. Dropping the finalizer first (the
+    // planted bug) lets the Backup vanish before the registration does.
+    if !ctx.bugs.leaked_registration {
+        ctx.scheduler.unregister(registration).await?;
+    }
     let mut released = backup.clone();
     released.finalizers_mut().retain(|f| f != FINALIZER);
     backups
         .replace(&backup.name_any(), &PostParams::default(), &released)
         .await?;
-    ctx.scheduler.unregister(registration).await?;
+    if ctx.bugs.leaked_registration {
+        ctx.scheduler.unregister(registration).await?;
+    }
     Ok(Action::await_change())
 }

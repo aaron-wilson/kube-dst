@@ -36,8 +36,20 @@ pub(crate) fn succeeded(job: &Job) -> bool {
         .is_some_and(|pods| pods > 0)
 }
 
+/// The one Job `backup` runs as. Being fixed, the name makes a second create
+/// fail with `409 AlreadyExists` instead of making a second Job.
+pub(crate) fn name_for(backup: &Backup) -> String {
+    format!("{}-run", backup.name_any())
+}
+
 /// A new Job for `backup`, owned by it so deleting the Backup removes the Job.
-pub(crate) fn for_backup(backup: &Backup) -> Job {
+/// With `generated_name` (the planted bug) the name is generated instead.
+pub(crate) fn for_backup(backup: &Backup, generated_name: bool) -> Job {
+    let (name, generate_name) = if generated_name {
+        (None, Some(format!("{}-", backup.name_any())))
+    } else {
+        (Some(name_for(backup)), None)
+    };
     let container = Container {
         name: "backup".to_owned(),
         image: Some("backup.example.com/runner:1".to_owned()),
@@ -45,12 +57,8 @@ pub(crate) fn for_backup(backup: &Backup) -> Job {
     };
     Job {
         metadata: ObjectMeta {
-            // Deliberate bug: a generated name makes every create succeed, so
-            // nothing stops a second Job when the list that preceded this create
-            // was stale or the operator restarted in between. A fixed name such
-            // as `{backup}-run` would turn the second create into a harmless
-            // `409 AlreadyExists`.
-            generate_name: Some(format!("{}-", backup.name_any())),
+            name,
+            generate_name,
             namespace: backup.namespace(),
             labels: Some([(BACKUP_LABEL.to_owned(), backup.name_any())].into()),
             owner_references: backup.controller_owner_ref(&()).map(|owner| vec![owner]),

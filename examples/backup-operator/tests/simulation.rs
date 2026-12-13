@@ -1,7 +1,8 @@
 //! The operator under the simulator: each Backup gets one Job, is registered,
 //! follows its Job to completion and is cleaned up when deleted; faults delay
-//! it but must not break it; the two planted bugs surface from real seeds; and
-//! a run replays exactly from its seed.
+//! it but do not break it; its two old bugs, put back on purpose, still surface
+//! from the seeds that first exposed them; and a run replays exactly from its
+//! seed.
 
 // Shared helpers here are assertions; a panic is the failure report.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -9,7 +10,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use backup_operator::{Backup, BackupPhase, BackupSpec, FINALIZER, FakeScheduler, owned_by, run};
+use backup_operator::{
+    Backup, BackupPhase, BackupSpec, FINALIZER, FakeScheduler, PlantedBugs, owned_by, run_with,
+};
 use k8s_openapi::api::batch::v1::Job;
 use kube::ResourceExt;
 use kube_dst::{ExternalService, Faults, Sim, SimBuilder, World, actors};
@@ -74,12 +77,16 @@ fn every_backup_is_registered_and_done(world: &World<'_>) -> bool {
 }
 
 fn world(scheduler: &Arc<FakeScheduler>, backups: &[&str]) -> SimBuilder {
+    world_with(PlantedBugs::none(), scheduler, backups)
+}
+
+fn world_with(bugs: PlantedBugs, scheduler: &Arc<FakeScheduler>, backups: &[&str]) -> SimBuilder {
     let controller_scheduler = Arc::clone(scheduler);
     let mut sim = Sim::builder()
         .crd::<Backup>()
         .resource_with_status::<Job>()
         .controller("backup", move |client| {
-            run(client, controller_scheduler.clone())
+            run_with(client, controller_scheduler.clone(), bugs)
         })
         .external("scheduler", Arc::new(SchedulerState(Arc::clone(scheduler))))
         .actor(actors::job_completer(Duration::from_secs(2)))
@@ -182,7 +189,7 @@ fn a_short_sweep_under_write_faults_passes() {
 #[test]
 fn a_failing_sweep_reports_the_seed_the_replay_command_and_the_trace() {
     let scheduler = Arc::new(FakeScheduler::default());
-    let failure = world(&scheduler, &["nightly"])
+    let failure = world_with(DUPLICATE_JOB, &scheduler, &["nightly"])
         .faults(stale_world_faults())
         .seeds(0..100)
         .try_run()
@@ -212,13 +219,59 @@ fn a_failing_sweep_reports_the_seed_the_replay_command_and_the_trace() {
     assert_eq!(lines.lines().count(), failure.trace.len());
 }
 
+const DUPLICATE_JOB: PlantedBugs = PlantedBugs {
+    duplicate_job: true,
+    ..PlantedBugs::none()
+};
+
+const LEAKED_REGISTRATION: PlantedBugs = PlantedBugs {
+    leaked_registration: true,
+    ..PlantedBugs::none()
+};
+
+/// The fixed operator survives every seed that once exposed the duplicate Job.
+#[test]
+fn the_fixed_operator_never_duplicates_a_job_under_stale_reads() {
+    let scheduler = Arc::new(FakeScheduler::default());
+    world(&scheduler, &["nightly", "weekly"])
+        .faults(stale_world_faults())
+        .seeds(0..100)
+        .run();
+}
+
+/// The fixed operator survives every seed that once leaked a registration.
+#[test]
+fn the_fixed_operator_never_leaks_a_registration_across_crashes() {
+    let scheduler = Arc::new(FakeScheduler::default());
+    deleted_after_20s(world(&scheduler, &["nightly"]))
+        .faults(Faults::default().crash_restarts(0.05))
+        .seeds(0..100)
+        .run();
+}
+
+/// Every fault at once, on the fixed operator.
+#[test]
+fn the_fixed_operator_survives_every_fault_at_once() {
+    let scheduler = Arc::new(FakeScheduler::default());
+    let everything = stale_world_faults()
+        .latency(Duration::from_millis(1), Duration::from_millis(50))
+        .conflicts(0.05)
+        .throttling(0.02)
+        .server_errors(0.02)
+        .crash_restarts(0.02);
+    deleted_after_20s(world(&scheduler, &["nightly", "weekly"]))
+        .faults(everything)
+        .seeds(0..100)
+        .run();
+}
+
 /// The planted duplicate-Job bug: under stale reads and watch faults, a
 /// reconcile that reads its Jobs from a stale cache creates a second one. Seed
 /// 0x2 is the first seed that shows it.
 #[test]
 fn stale_reads_expose_the_planted_duplicate_job_bug() {
     let scheduler = Arc::new(FakeScheduler::default());
-    let failure = world(&scheduler, &["nightly"])
+    let failure = world_with(DUPLICATE_JOB, &scheduler, &["nightly"])
         .faults(stale_world_faults())
         .seed(0x2)
         .try_run()
@@ -240,7 +293,7 @@ fn stale_reads_expose_the_planted_duplicate_job_bug() {
 #[test]
 fn a_crash_while_releasing_exposes_the_planted_leaked_registration() {
     let scheduler = Arc::new(FakeScheduler::default());
-    let failure = deleted_after_20s(world(&scheduler, &["nightly"]))
+    let failure = deleted_after_20s(world_with(LEAKED_REGISTRATION, &scheduler, &["nightly"]))
         .faults(Faults::default().crash_restarts(0.05))
         .seed(0x1)
         .try_run()

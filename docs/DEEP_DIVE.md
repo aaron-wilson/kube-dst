@@ -262,6 +262,10 @@ conflicts. The retry lists Jobs from cache, gets a state from before
 `nightly-6lsh8` existed, and creates `nightly-qvdck`. A fixed Job name would
 have turned the second create into a harmless `409 AlreadyExists`.
 
+**Fixed** by naming the Job `{backup}-run`. The buggy variant is kept behind a
+flag, and seed `0x2` still breaks it the same way, which proves the faults that
+found it still do.
+
 ### Leaked registration after a crash (planted)
 
 The example operator's second planted bug: when a Backup is deleted it removes
@@ -286,6 +290,34 @@ API server completes the deletion (and collects the Job), the process dies
 before it sees the answer, and the restarted process finds no Backup and
 therefore nothing to clean up. Unregistering first, idempotently, closes the
 window.
+
+**Fixed** by unregistering before dropping the finalizer; seed `0x1` still
+breaks the kept buggy variant.
+
+### A Backup stuck in Running after the duplicate-Job fix (found, not planted)
+
+The first fix for the duplicate Job kept the cached list and treated a
+`409 AlreadyExists` on create as "the Job exists, so the Backup is Running".
+The simulator rejected it: on seed `0x1` of the stale-read sweep, "every Backup
+is registered and done" failed after the world settled.
+
+```
+{"change":"MODIFIED","object":"Job default/weekly-run","rv":10,"t_ms":4000}
+{"client":"backup","fault":"stale read at rv 5","request":"GET /apis/batch/v1/namespaces/default/jobs?&labelSelector=backup.example.com%2Fbackup%3Dweekly&resourceVersion=0&resourceVersionMatch=NotOlderThan","status":200,"t_ms":4012}
+{"client":"backup","request":"POST /apis/batch/v1/namespaces/default/jobs?","status":409,"t_ms":4016}
+{"event":"faults off","t_ms":60000}
+{"event":"settled","t_ms":65000}
+{"step":11,"t_ms":65000,"violated":"every Backup is registered and done"}
+```
+
+The Job `weekly-run` completed at 4.0 s. The reconcile that this woke read a
+stale list from before the Job existed, tried to create it, got `409`, and
+concluded "Running". Its status already said Running, so it wrote nothing and
+waited for the next change, which never came: the Job had already finished.
+The operator now reads its Job by name with a consistent read, and after an
+unexpected `409` it requeues instead of guessing. With that change every
+fault at once (stale reads, watch drops and delays, compaction, injected
+errors, crashes) passes seeds 0–999.
 
 ## Fidelity matrix
 
