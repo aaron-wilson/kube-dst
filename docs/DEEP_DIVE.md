@@ -215,7 +215,8 @@ A failure is only useful if it replays. The rules that make that true:
   runtime took to start. The runner sleeps one virtual millisecond before
   anything else, which puts the clock on the grid.
 - **Checked, not assumed.** The determinism test runs the example operator with
-  one and two Backups eleven times each and requires identical traces; six
+  one and two Backups, under stale reads, watch faults, compaction and crashes,
+  eleven times each and requires identical traces; six
   Backups gave identical traces in 100 repeats and in five separate processes.
   kube-runtime still keeps in-flight reconciles in a `HashMap` with a per-process
   random hasher. No divergence has been observed from it, but it is the first
@@ -426,3 +427,18 @@ yet.
 - **Refuse what you do not simulate.** Silently accepting a request the simulator
   does not model (a dry run, a label selector, a patch type) produces a test that passes for the
   wrong reason. A clear error is a better simulator than a plausible lie.
+
+## Prior art
+
+- **Sieve** (OSDI 2022) tests Kubernetes controllers by perturbing what they
+  observe, such as stale and missing states, against a real cluster, and found
+  many bugs in production operators. kube-dst borrows the fault ideas and moves
+  them in-process: no cluster, deterministic, a seed per run.
+- **Acto** (SOSP 2023) explores operator behavior end to end by generating
+  desired-state changes and checking the resulting system state.
+- **Deterministic simulation testing**, as practiced by FoundationDB and others,
+  is the overall approach: run the real code on a simulated world with one
+  source of randomness, so any failure replays exactly.
+- **Delta debugging** (Zeller and Hildebrandt, "Simplifying and Isolating
+  Failure-Inducing Input", IEEE TSE 2002) is the shrinking algorithm.
+

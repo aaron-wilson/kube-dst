@@ -11,24 +11,22 @@ use futures::stream;
 use http::{HeaderValue, Response, header::CONTENT_TYPE};
 use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::time::Instant;
 
 use super::registry::ResourceType;
 use super::response::{self, ResponseBody};
+use super::watch_wire::{as_seen_through, error_line, initial_events_end, line};
 use crate::cluster::Cluster;
 use crate::faults::FaultLayer;
 use crate::selector::Selection;
-use crate::store::{EventKind, Gvk, StoreEvent};
+use crate::store::{EventKind, Gvk};
 use crate::trace::Trace;
 
 /// Server-side watch duration when the client sends no `timeoutSeconds`. Real
 /// servers pick a random value of at least 30 minutes; a fixed one keeps runs
 /// deterministic.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1800);
-
-/// Annotation on the bookmark that ends the initial events of a streaming list.
-const INITIAL_EVENTS_END: &str = "k8s.io/initial-events-end";
 
 struct Follow {
     cluster: Cluster,
@@ -193,58 +191,4 @@ async fn next_frame(mut f: Follow) -> Option<(Result<Frame<Bytes>, Infallible>, 
             () = tokio::time::sleep_until(f.deadline) => return None,
         }
     }
-}
-
-/// What a watch with `selection` reports for a change: objects entering the
-/// selection arrive as `ADDED`, objects leaving it as `DELETED`, as on a real
-/// server, and changes entirely outside it are not reported.
-fn as_seen_through<'a>(
-    selection: &Selection,
-    event: &'a StoreEvent,
-) -> Option<(&'static str, &'a Value)> {
-    let was = event
-        .previous
-        .as_ref()
-        .is_some_and(|p| selection.matches(p));
-    let is = event.kind != EventKind::Deleted && selection.matches(&event.object);
-    let kind = match (was, is) {
-        (false, true) => EventKind::Added,
-        (true, true) => EventKind::Modified,
-        (true, false) => EventKind::Deleted,
-        (false, false) => return None,
-    };
-    Some((kind.wire_name(), &event.object))
-}
-
-fn line(kind: &str, object: &Value) -> Bytes {
-    let mut bytes =
-        serde_json::to_vec(&json!({ "type": kind, "object": object })).unwrap_or_default();
-    bytes.push(b'\n');
-    Bytes::from(bytes)
-}
-
-/// A watch `ERROR` event carrying a `Status`.
-fn error_line(code: u16, reason: &str, message: &str) -> Bytes {
-    let status = json!({
-        "kind": "Status",
-        "apiVersion": "v1",
-        "metadata": {},
-        "status": "Failure",
-        "message": message,
-        "reason": reason,
-        "code": code,
-    });
-    line("ERROR", &status)
-}
-
-fn initial_events_end(rt: &ResourceType, resource_version: u64) -> Bytes {
-    let bookmark = json!({
-        "apiVersion": rt.gvk.api_version(),
-        "kind": rt.gvk.kind,
-        "metadata": {
-            "resourceVersion": resource_version.to_string(),
-            "annotations": { INITIAL_EVENTS_END: "true" },
-        },
-    });
-    line("BOOKMARK", &bookmark)
 }
