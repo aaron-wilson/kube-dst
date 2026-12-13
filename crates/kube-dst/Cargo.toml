@@ -15,6 +15,7 @@ futures.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+json-patch.workspace = true
 kube.workspace = true
 rand_chacha.workspace = true
 rand_core.workspace = true
@@ -26,7 +27,7 @@ tower.workspace = true
 
 [dev-dependencies]
 k8s-openapi.workspace = true
-kube = { workspace = true, features = ["runtime", "derive"] }
+kube = { workspace = true, features = ["runtime", "derive", "jsonpatch"] }
 schemars.workspace = true
 serde.workspace = true
 

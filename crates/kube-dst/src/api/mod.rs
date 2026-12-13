@@ -20,6 +20,7 @@ use http_body_util::BodyExt;
 use tower::Service;
 
 use crate::cluster::Cluster;
+use crate::store::PatchTarget;
 use crate::trace::Trace;
 use handlers::Addressed;
 use serde_json::json;
@@ -110,11 +111,18 @@ impl ApiServer {
             return response::not_served();
         }
         let cluster = &self.cluster;
+        let content_type = parts
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
         if on_status {
             // The status endpoint reads the whole object and writes only its status.
             return match (&parts.method, addressed) {
                 (&Method::GET, Some(at)) => handlers::get(cluster, rt, &at),
                 (&Method::PUT, Some(at)) => handlers::replace_status(cluster, rt, &at, &body),
+                (&Method::PATCH, Some(at)) => {
+                    handlers::patch(cluster, rt, &at, content_type, &body, PatchTarget::Status)
+                }
                 _ => response::method_not_allowed(),
             };
         }
@@ -128,6 +136,9 @@ impl ApiServer {
                 handlers::create(cluster, rt, namespace, &body)
             }
             (&Method::PUT, Some(at)) => handlers::replace(cluster, rt, &at, &body),
+            (&Method::PATCH, Some(at)) => {
+                handlers::patch(cluster, rt, &at, content_type, &body, PatchTarget::Main)
+            }
             (&Method::DELETE, Some(at)) => handlers::delete(cluster, rt, &at),
             _ => response::method_not_allowed(),
         }

@@ -11,7 +11,9 @@ pub mod widget;
 
 use futures::{StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace};
-use kube::api::{DeleteParams, ListParams, ObjectMeta, PostParams, WatchEvent, WatchParams};
+use kube::api::{
+    DeleteParams, ListParams, ObjectMeta, Patch, PatchParams, PostParams, WatchEvent, WatchParams,
+};
 use kube::{Api, Client};
 use std::collections::BTreeMap;
 
@@ -138,6 +140,123 @@ pub async fn status_subresource_isolates_spec_and_status(client: Client, ns: &st
 
     let read = api.get_status("st").await.unwrap();
     assert_eq!((read.spec.size, read.status), (2, via_status.status));
+}
+
+/// Merge patches change named fields, delete with `null`, and treat a
+/// `resourceVersion` they carry as a precondition.
+pub async fn merge_patch(client: Client, ns: &str) {
+    let api: Api<ConfigMap> = Api::namespaced(client, ns);
+    let mut cm = config_map("mp", "v1");
+    cm.data = Some(BTreeMap::from([
+        ("keep".to_owned(), "k".to_owned()),
+        ("drop".to_owned(), "d".to_owned()),
+    ]));
+    let created = api.create(&PostParams::default(), &cm).await.unwrap();
+    let patch = serde_json::json!({ "data": { "drop": null, "new": "n" } });
+    let patched = api
+        .patch("mp", &PatchParams::default(), &Patch::Merge(&patch))
+        .await
+        .unwrap();
+    let data = patched.data.unwrap();
+    assert_eq!(data.get("keep").map(String::as_str), Some("k"));
+    assert_eq!(data.get("new").map(String::as_str), Some("n"));
+    assert!(!data.contains_key("drop"));
+    assert_ne!(
+        patched.metadata.resource_version,
+        created.metadata.resource_version
+    );
+
+    let stale = serde_json::json!({
+        "metadata": { "resourceVersion": created.metadata.resource_version },
+        "data": { "x": "y" }
+    });
+    let (code, reason) = api_error(
+        api.patch("mp", &PatchParams::default(), &Patch::Merge(&stale))
+            .await,
+    );
+    assert_eq!((code, reason.as_str()), (409, "Conflict"));
+}
+
+/// JSON patches apply all or nothing; a failed `test` leaves the object alone.
+pub async fn json_patch(client: Client, ns: &str) {
+    let api: Api<ConfigMap> = Api::namespaced(client, ns);
+    api.create(&PostParams::default(), &config_map("jp", "v1"))
+        .await
+        .unwrap();
+    let ops: json_patch::Patch = serde_json::from_value(serde_json::json!([
+        { "op": "test", "path": "/data/key", "value": "v1" },
+        { "op": "replace", "path": "/data/key", "value": "v2" }
+    ]))
+    .unwrap();
+    let patched = api
+        .patch("jp", &PatchParams::default(), &Patch::Json::<()>(ops))
+        .await
+        .unwrap();
+    assert_eq!(
+        patched.data.unwrap().get("key").map(String::as_str),
+        Some("v2")
+    );
+
+    let failing: json_patch::Patch = serde_json::from_value(serde_json::json!([
+        { "op": "replace", "path": "/data/key", "value": "v3" },
+        { "op": "test", "path": "/data/key", "value": "nope" }
+    ]))
+    .unwrap();
+    let refused = api
+        .patch("jp", &PatchParams::default(), &Patch::Json::<()>(failing))
+        .await;
+    assert!(refused.is_err());
+    let now = api.get("jp").await.unwrap();
+    assert_eq!(now.data.unwrap().get("key").map(String::as_str), Some("v2"));
+}
+
+/// Server-side apply creates a missing object and updates an existing one.
+pub async fn apply_patch(client: Client, ns: &str) {
+    let api: Api<ConfigMap> = Api::namespaced(client, ns);
+    let pp = PatchParams::apply("kube-dst-conformance");
+    let first = serde_json::json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": { "name": "ap" }, "data": { "a": "1" }
+    });
+    let created = api.patch("ap", &pp, &Patch::Apply(&first)).await.unwrap();
+    assert_eq!(
+        created.data.unwrap().get("a").map(String::as_str),
+        Some("1")
+    );
+    let second = serde_json::json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": { "name": "ap" }, "data": { "a": "2" }
+    });
+    let updated = api.patch("ap", &pp, &Patch::Apply(&second)).await.unwrap();
+    assert_eq!(
+        updated.data.unwrap().get("a").map(String::as_str),
+        Some("2")
+    );
+}
+
+/// A patch on `/status` changes only status; on the object it never does.
+pub async fn status_patch(client: Client, ns: &str) {
+    let api: Api<Widget> = Api::namespaced(client, ns);
+    api.create(
+        &PostParams::default(),
+        &Widget::new("sp", WidgetSpec { size: 1 }),
+    )
+    .await
+    .unwrap();
+    let both = serde_json::json!({ "spec": { "size": 5 }, "status": { "ready": true } });
+    let on_status = api
+        .patch_status("sp", &PatchParams::default(), &Patch::Merge(&both))
+        .await
+        .unwrap();
+    assert_eq!(on_status.spec.size, 1);
+    assert_eq!(on_status.status, Some(WidgetStatus { ready: true }));
+    let off = serde_json::json!({ "spec": { "size": 5 }, "status": { "ready": false } });
+    let on_main = api
+        .patch("sp", &PatchParams::default(), &Patch::Merge(&off))
+        .await
+        .unwrap();
+    assert_eq!(on_main.spec.size, 5);
+    assert_eq!(on_main.status, Some(WidgetStatus { ready: true }));
 }
 
 /// A cluster-scoped kind is addressed without a namespace; `Namespace` is the

@@ -56,6 +56,38 @@ async fn status_is_not_served_for_kinds_without_the_subresource() {
 }
 
 #[tokio::test]
+async fn merge_patch() {
+    conformance::merge_patch(client(), "default").await;
+}
+
+#[tokio::test]
+async fn json_patch() {
+    conformance::json_patch(client(), "default").await;
+}
+
+#[tokio::test]
+async fn apply_patch() {
+    conformance::apply_patch(client(), "default").await;
+}
+
+#[tokio::test]
+async fn status_patch() {
+    conformance::status_patch(client(), "default").await;
+}
+
+#[tokio::test]
+async fn strategic_merge_patch_is_refused() {
+    use kube::api::{Patch, PatchParams};
+    let api: kube::Api<Widget> = kube::Api::namespaced(client(), "default");
+    let patch = serde_json::json!({ "spec": { "size": 2 } });
+    let refused = api
+        .patch("w", &PatchParams::default(), &Patch::Strategic(&patch))
+        .await;
+    let (code, reason) = conformance::api_error(refused);
+    assert_eq!((code, reason.as_str()), (415, "UnsupportedMediaType"));
+}
+
+#[tokio::test]
 async fn cluster_scoped_round_trip() {
     conformance::cluster_scoped_round_trip(client(), "kube-dst-conformance").await;
 }

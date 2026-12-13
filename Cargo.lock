@@ -818,6 +818,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "json-patch",
  "k8s-openapi",
  "kube",
  "rand_chacha",

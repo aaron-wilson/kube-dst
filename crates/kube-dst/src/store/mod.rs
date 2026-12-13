@@ -9,6 +9,7 @@ mod events;
 mod key;
 mod meta;
 mod names;
+mod patch;
 #[cfg(test)]
 mod tests;
 mod update;
@@ -17,6 +18,7 @@ mod validate;
 pub use error::StoreError;
 pub use events::{EventKind, StoreEvent};
 pub use key::{Gvk, ObjectKey};
+pub use patch::{Patch, PatchTarget};
 
 use std::collections::{BTreeMap, BTreeSet};
 

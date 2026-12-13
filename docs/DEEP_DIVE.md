@@ -191,7 +191,10 @@ yet.
 | List pagination (`limit`, `continue`) | ✗ | `limit` is ignored; every list returns all matches in one page. |
 | Status subresource | ✓ | For kinds registered with one: `GET` and `PUT` on `/status`; the main endpoint ignores `status`, the status endpoint ignores everything else. A custom resource is registered with its `CustomResourceDefinition`, which says whether it has one. |
 | Other subresources (`/scale`, `/finalize`, ...) | ✗ | `404 NotFound`. |
-| Patch | ✗ | Not served yet: `405 MethodNotAllowed`, on `/status` too. |
+| JSON merge patch (RFC 7396) | ✓ | On the object and on `/status`. A `resourceVersion` in the patch is a precondition. |
+| JSON patch (RFC 6902) | ✓ | All or nothing; a failed `test` or bad path is `422 Invalid`, a malformed document `400`. The status codes are best-effort. |
+| Server-side apply | approximated | Merge patch that creates a missing object. Field managers and ownership conflicts are not tracked; `force` is ignored. |
+| Strategic merge patch | refused | `415 UnsupportedMediaType`. A real server refuses it for custom resources but accepts it for built-in kinds. |
 | Query parameters | ✓ | Form-decoded (`%XX`, `+` as space), as kube-client encodes them. |
 | Namespaces must exist before objects are created in them | ✗ | Any namespace is accepted; `Namespace` objects are not consulted. |
 | DELETE preconditions and `propagationPolicy` | ✗ | The request body is ignored; the object is removed at once. |
@@ -213,6 +216,11 @@ yet.
 - **Never pick a Kubernetes version in a library.** `k8s-openapi` needs exactly
   one version feature enabled across the whole build. A library that enables one
   collides with the application's choice; enable it only in dev-dependencies.
+- **A patch is a replace in disguise.** It is tempting to apply a patch
+  straight to the stored object. Doing that skips every rule a replace enforces:
+  the `resourceVersion` precondition, server-owned fields, and the status
+  subresource split. kube-dst applies the patch to a copy and sends the result
+  through the same update path as `PUT`, so patch and replace cannot drift apart.
 - **Refuse what you do not simulate.** Silently accepting a request the simulator
   does not model (a dry run, a label selector, a patch type) produces a test that passes for the
   wrong reason. A clear error is a better simulator than a plausible lie.
