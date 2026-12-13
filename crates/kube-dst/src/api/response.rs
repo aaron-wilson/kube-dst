@@ -13,10 +13,20 @@ use crate::store::StoreError;
 /// Body type of every simulated API response, streaming or not.
 pub type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
 
+const SERIALIZATION_FAILED: &[u8] = br#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"the simulator could not serialize its response","reason":"InternalError","code":500}"#;
+
 /// A JSON response with the given status code.
 pub(crate) fn json(code: StatusCode, value: &Value) -> Response<ResponseBody> {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
-    let mut response = Response::new(Full::new(Bytes::from(bytes)).boxed_unsync());
+    // A JSON value always serializes; if that ever changed, answering with an
+    // empty 200 would hide it, so the fallback is an explicit 500.
+    let (code, bytes) = match serde_json::to_vec(value) {
+        Ok(bytes) => (code, Bytes::from(bytes)),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Bytes::from_static(SERIALIZATION_FAILED),
+        ),
+    };
+    let mut response = Response::new(Full::new(bytes).boxed_unsync());
     *response.status_mut() = code;
     response
         .headers_mut()

@@ -47,17 +47,48 @@ pub(crate) fn parse_path(path: &str) -> Option<Target> {
     })
 }
 
-/// Splits a query string into its parameters; a repeated key keeps the last value.
+/// Splits a query string into its decoded parameters; a repeated key keeps the
+/// last value. Undecodable values are passed through as written.
 pub(crate) fn parse_query(query: Option<&str>) -> BTreeMap<String, String> {
     query
         .unwrap_or_default()
         .split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| match pair.split_once('=') {
-            Some((k, v)) => (k.to_owned(), v.to_owned()),
-            None => (pair.to_owned(), String::new()),
+            Some((k, v)) => (decode(k), decode(v)),
+            None => (decode(pair), String::new()),
         })
         .collect()
+}
+
+/// Decodes `application/x-www-form-urlencoded` text: `%XX` escapes and `+` for
+/// a space, which is how kube-client encodes selector values such as `app=x`.
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        let escaped = (byte == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (byte, escaped) {
+            (_, Some(decoded)) => {
+                out.push(decoded);
+                i += 3;
+            }
+            (b'+', None) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (other, None) => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
 #[cfg(test)]
@@ -136,6 +167,23 @@ mod tests {
         for path in ["/", "/healthz", "/api", "/api/v1", "/apis/x.io/v1/a/b/c/d"] {
             assert!(parse_path(path).is_none(), "{path}");
         }
+    }
+
+    #[test]
+    fn decodes_escapes_and_plus() {
+        let q = parse_query(Some(
+            "labelSelector=app%3Dx%2Ctier+in+%28a%29&resourceVersion=%31%32",
+        ));
+        assert_eq!(
+            q.get("labelSelector").map(String::as_str),
+            Some("app=x,tier in (a)")
+        );
+        assert_eq!(q.get("resourceVersion").map(String::as_str), Some("12"));
+        // Broken escapes stay as written rather than being guessed at.
+        let odd = parse_query(Some("a=%zz&b=%4&c=%E2%28"));
+        assert_eq!(odd.get("a").map(String::as_str), Some("%zz"));
+        assert_eq!(odd.get("b").map(String::as_str), Some("%4"));
+        assert_eq!(odd.get("c").map(String::as_str), Some("%E2%28"));
     }
 
     #[test]

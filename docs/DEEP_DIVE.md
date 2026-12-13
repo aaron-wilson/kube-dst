@@ -192,6 +192,9 @@ yet.
 | Status subresource | ✓ | For kinds registered with one: `GET` and `PUT` on `/status`; the main endpoint ignores `status`, the status endpoint ignores everything else. A custom resource is registered with its `CustomResourceDefinition`, which says whether it has one. |
 | Other subresources (`/scale`, `/finalize`, ...) | ✗ | `404 NotFound`. |
 | Patch | ✗ | Not served yet: `405 MethodNotAllowed`, on `/status` too. |
+| Query parameters | ✓ | Form-decoded (`%XX`, `+` as space), as kube-client encodes them. |
+| Namespaces must exist before objects are created in them | ✗ | Any namespace is accepted; `Namespace` objects are not consulted. |
+| DELETE preconditions and `propagationPolicy` | ✗ | The request body is ignored; the object is removed at once. |
 | Admission webhooks, RBAC, schema validation | ✗ | Out of scope. |
 
 ## Traps
