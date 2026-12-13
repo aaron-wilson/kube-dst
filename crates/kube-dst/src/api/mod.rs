@@ -2,6 +2,7 @@
 //! ordinary `kube::Client` can be built on top of it with no network involved.
 
 mod handlers;
+mod reads;
 mod registry;
 mod request;
 mod response;
@@ -123,6 +124,18 @@ impl ApiServer {
             return response::not_served();
         }
         let cluster = &self.cluster;
+        let faults = self.faults.as_deref();
+        let is_watch = query.get("watch").is_some_and(|w| w == "true" || w == "1");
+        let view = if parts.method == Method::GET && !is_watch {
+            let (current, oldest) =
+                cluster.read(|store| (store.resource_version(), store.compacted_through()));
+            match reads::choose(&query, current, oldest, faults) {
+                Ok(view) => view,
+                Err(reply) => return *reply,
+            }
+        } else {
+            reads::View::Latest
+        };
         let content_type = parts
             .headers
             .get(http::header::CONTENT_TYPE)
@@ -130,7 +143,7 @@ impl ApiServer {
         if on_status {
             // The status endpoint reads the whole object and writes only its status.
             return match (&parts.method, addressed) {
-                (&Method::GET, Some(at)) => handlers::get(cluster, rt, &at),
+                (&Method::GET, Some(at)) => handlers::get(cluster, rt, &at, view),
                 (&Method::PUT, Some(at)) => handlers::replace_status(cluster, rt, &at, &body),
                 (&Method::PATCH, Some(at)) => {
                     handlers::patch(cluster, rt, &at, content_type, &body, PatchTarget::Status)
@@ -139,11 +152,20 @@ impl ApiServer {
             };
         }
         match (&parts.method, addressed) {
-            (&Method::GET, Some(at)) => handlers::get(cluster, rt, &at),
-            (&Method::GET, None) if query.get("watch").is_some_and(|w| w == "true" || w == "1") => {
-                watch::watch(cluster, rt, namespace, &query, selection)
-            }
-            (&Method::GET, None) => handlers::list(cluster, rt, namespace, &selection),
+            (&Method::GET, Some(at)) => stale(view, handlers::get(cluster, rt, &at, view)),
+            (&Method::GET, None) if is_watch => watch::watch(
+                cluster,
+                rt,
+                namespace,
+                &query,
+                selection,
+                self.faults.clone(),
+                self.trace.clone(),
+            ),
+            (&Method::GET, None) => stale(
+                view,
+                handlers::list(cluster, rt, namespace, &selection, view),
+            ),
             (&Method::POST, None) if !rt.namespaced || namespace.is_some() => {
                 handlers::create(cluster, rt, namespace, &body)
             }
@@ -155,6 +177,14 @@ impl ApiServer {
             _ => response::method_not_allowed(),
         }
     }
+}
+
+/// Marks a response served from an older state.
+fn stale(view: reads::View, mut response: Response<ResponseBody>) -> Response<ResponseBody> {
+    if let reads::View::At(version) = view {
+        response.extensions_mut().insert(reads::StaleRead(version));
+    }
+    response
 }
 
 impl Service<Request<kube::client::Body>> for ApiServer {
@@ -189,6 +219,9 @@ impl Service<Request<kube::client::Body>> for ApiServer {
                 line["status"] = response.status().as_u16().into();
                 if let Some(fault) = injected {
                     line["fault"] = format!("{fault:?}").into();
+                }
+                if let Some(reads::StaleRead(version)) = response.extensions().get() {
+                    line["fault"] = format!("stale read at rv {version}").into();
                 }
                 trace.record(line);
             }

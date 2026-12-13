@@ -66,6 +66,14 @@ async fn simulate(world: &SimBuilder, seed: u64) -> Result<Report, Failure> {
         tasks.push(tokio::spawn(actor.run(ctx)));
     }
 
+    if let Some(every) = world.faults.compaction_period() {
+        tasks.push(tokio::spawn(compact_periodically(
+            cluster.clone(),
+            every,
+            trace.clone(),
+        )));
+    }
+
     tokio::select! {
         biased;
         () = checker.tripped() => {}
@@ -89,5 +97,17 @@ async fn simulate(world: &SimBuilder, seed: u64) -> Result<Report, Failure> {
             trace: trace.lines(),
             cluster,
         }),
+    }
+}
+
+/// Like etcd's periodic compaction: every `every`, forget the history older
+/// than the previous compaction point, so one period of history stays.
+async fn compact_periodically(cluster: Cluster, every: Duration, trace: Trace) {
+    let mut keep_from = 0;
+    loop {
+        tokio::time::sleep(every).await;
+        cluster.with(|store, _| store.compact(keep_from));
+        trace.record(json!({ "event": "compacted", "through": keep_from }));
+        keep_from = cluster.read(|store| store.resource_version());
     }
 }

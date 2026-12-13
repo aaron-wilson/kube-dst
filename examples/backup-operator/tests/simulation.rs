@@ -129,6 +129,36 @@ fn injected_write_errors_are_retried_through() {
     assert!(injected > 20, "only {injected} faults injected");
 }
 
+/// The planted duplicate-Job bug: under stale reads and watch faults, a
+/// reconcile that reads its Jobs from a stale cache creates a second one. Seed
+/// 0x2 is the first seed that shows it.
+#[test]
+fn stale_reads_expose_the_planted_duplicate_job_bug() {
+    let scheduler = Arc::new(FakeScheduler::default());
+    let failure = world(&scheduler, &["nightly"])
+        .faults(stale_world_faults())
+        .seed(0x2)
+        .try_run()
+        .unwrap_err();
+    assert_eq!(failure.invariant, "at most one Job per Backup");
+    assert_eq!(failure.step, 5);
+    assert!(
+        failure
+            .trace
+            .iter()
+            .any(|l| l.contains("stale read at rv 0") && l.contains("/jobs?")),
+        "the second create follows a stale Job list"
+    );
+}
+
+fn stale_world_faults() -> Faults {
+    Faults::default()
+        .stale_reads(0.3)
+        .watch_drops(0.05)
+        .watch_delays(0.1, Duration::from_millis(500))
+        .compaction(Duration::from_secs(10))
+}
+
 /// A run must replay exactly from its seed. Repeated, because nondeterminism
 /// from a dependency shows up in only some fraction of runs.
 #[test]

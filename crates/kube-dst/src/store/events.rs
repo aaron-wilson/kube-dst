@@ -45,9 +45,27 @@ pub struct StoreEvent {
 #[derive(Debug, Default)]
 pub(crate) struct EventLog {
     events: Vec<StoreEvent>,
+    /// Every event at or below this version has been dropped.
+    compacted_through: u64,
 }
 
 impl EventLog {
+    pub(crate) fn compacted_through(&self) -> u64 {
+        self.compacted_through
+    }
+
+    /// Drops every event at or below `resource_version`.
+    pub(crate) fn compact(&mut self, resource_version: u64) {
+        if resource_version <= self.compacted_through {
+            return;
+        }
+        let keep = self
+            .events
+            .partition_point(|e| e.resource_version <= resource_version);
+        self.events.drain(..keep);
+        self.compacted_through = resource_version;
+    }
+
     pub(crate) fn push(&mut self, event: StoreEvent) {
         self.events.push(event);
     }

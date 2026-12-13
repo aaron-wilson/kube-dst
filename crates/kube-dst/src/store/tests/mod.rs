@@ -1,3 +1,4 @@
+mod history;
 mod lifecycle;
 mod status;
 

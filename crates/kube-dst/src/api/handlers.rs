@@ -3,11 +3,14 @@
 use http::StatusCode;
 use serde_json::{Value, json};
 
+use super::reads::View;
 use super::registry::ResourceType;
 use super::response::{self, ResponseBody};
 use crate::cluster::Cluster;
 use crate::selector::Selection;
-use crate::store::{DeleteOptions, ObjectKey, Patch, PatchTarget, Propagation};
+use crate::store::{
+    DeleteOptions, ObjectKey, ObjectList, Patch, PatchTarget, Propagation, StoreError,
+};
 
 type Reply = http::Response<ResponseBody>;
 
@@ -23,8 +26,18 @@ impl Addressed<'_> {
     }
 }
 
-pub(crate) fn get(cluster: &Cluster, rt: &ResourceType, at: &Addressed<'_>) -> Reply {
-    match cluster.read(|store| store.get(&at.key(rt)).cloned()) {
+pub(crate) fn get(cluster: &Cluster, rt: &ResourceType, at: &Addressed<'_>, view: View) -> Reply {
+    let key = at.key(rt);
+    let found = cluster.read(|store| match view {
+        View::Latest => store.get(&key).cloned(),
+        View::At(version) => store.state_at(version).and_then(|state| {
+            state
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| StoreError::NotFound(Box::new(key.clone())))
+        }),
+    });
+    match found {
         Ok(obj) => response::json(StatusCode::OK, &obj),
         Err(err) => response::store_error(rt, &err),
     }
@@ -35,8 +48,25 @@ pub(crate) fn list(
     rt: &ResourceType,
     namespace: Option<&str>,
     selection: &Selection,
+    view: View,
 ) -> Reply {
-    let list = cluster.read(|store| store.list(&rt.gvk, namespace));
+    let list = cluster.read(|store| match view {
+        View::Latest => Ok(store.list(&rt.gvk, namespace)),
+        View::At(version) => store.state_at(version).map(|state| ObjectList {
+            items: state
+                .iter()
+                .filter(|(k, _)| {
+                    k.gvk == rt.gvk && (namespace.is_none() || k.namespace.as_deref() == namespace)
+                })
+                .map(|(_, v)| v.clone())
+                .collect(),
+            resource_version: version,
+        }),
+    });
+    let list = match list {
+        Ok(list) => list,
+        Err(err) => return response::store_error(rt, &err),
+    };
     let items: Vec<&Value> = list.items.iter().filter(|o| selection.matches(o)).collect();
     let body = json!({
         "apiVersion": rt.gvk.api_version(),

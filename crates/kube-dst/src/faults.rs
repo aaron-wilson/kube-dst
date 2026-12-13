@@ -16,6 +16,12 @@ pub struct Faults {
     pub(crate) conflicts: f64,
     pub(crate) throttling: f64,
     pub(crate) server_errors: f64,
+    pub(crate) stale_reads: f64,
+    pub(crate) stale_window: u64,
+    pub(crate) watch_delays: f64,
+    pub(crate) max_watch_delay: Duration,
+    pub(crate) watch_drops: f64,
+    pub(crate) compaction: Option<Duration>,
 }
 
 impl Default for Faults {
@@ -26,6 +32,12 @@ impl Default for Faults {
             conflicts: 0.0,
             throttling: 0.0,
             server_errors: 0.0,
+            stale_reads: 0.0,
+            stale_window: 30,
+            watch_delays: 0.0,
+            max_watch_delay: Duration::from_secs(2),
+            watch_drops: 0.0,
+            compaction: None,
         }
     }
 }
@@ -72,6 +84,48 @@ impl Faults {
     pub fn server_errors(mut self, rate: f64) -> Self {
         self.server_errors = clamp(rate);
         self
+    }
+}
+
+impl Faults {
+    /// Reads that allow a cached answer (`resourceVersion=0`, or "not older
+    /// than" a version) are served from an older state that really existed,
+    /// at most `stale_window` resourceVersions back. Reads without a
+    /// resourceVersion are consistent reads and are never stale.
+    pub fn stale_reads(mut self, rate: f64) -> Self {
+        self.stale_reads = clamp(rate);
+        self
+    }
+
+    /// How many resourceVersions back a stale read may go. Defaults to 30.
+    pub fn stale_window(mut self, versions: u64) -> Self {
+        self.stale_window = versions;
+        self
+    }
+
+    /// Batches of watch events held back by up to `max` of virtual time, order
+    /// preserved.
+    pub fn watch_delays(mut self, rate: f64, max: Duration) -> Self {
+        self.watch_delays = clamp(rate);
+        self.max_watch_delay = max;
+        self
+    }
+
+    /// Watch streams closed before their timeout, per batch of events.
+    pub fn watch_drops(mut self, rate: f64) -> Self {
+        self.watch_drops = clamp(rate);
+        self
+    }
+
+    /// Compacts the store's history every `every` of virtual time, keeping one
+    /// period. Watches resuming from older versions get `410 Gone`.
+    pub fn compaction(mut self, every: Duration) -> Self {
+        self.compaction = Some(every);
+        self
+    }
+
+    pub(crate) fn compaction_period(&self) -> Option<Duration> {
+        self.compaction.filter(|every| !every.is_zero())
     }
 }
 
@@ -127,6 +181,42 @@ impl FaultLayer {
             .unwrap_or_else(PoisonError::into_inner)
             .next_u64();
         min + Duration::from_micros(draw % (span + 1))
+    }
+
+    /// For a read that tolerates staleness down to `oldest_allowed`: the older
+    /// version to serve it from, or `None` to serve the latest state.
+    pub(crate) fn stale_version(&self, oldest_allowed: u64, current: u64) -> Option<u64> {
+        if !self.chance(self.faults.stale_reads) {
+            return None;
+        }
+        let oldest = oldest_allowed.max(current.saturating_sub(self.faults.stale_window));
+        let span = current.saturating_sub(oldest);
+        let draw = self
+            .rng
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_u64();
+        let version = oldest + draw % (span + 1);
+        (version < current).then_some(version)
+    }
+
+    /// Before delivering a batch of watch events: how long to hold it back.
+    pub(crate) fn watch_delay(&self) -> Option<Duration> {
+        if !self.chance(self.faults.watch_delays) {
+            return None;
+        }
+        let max = u64::try_from(self.faults.max_watch_delay.as_millis()).unwrap_or(u64::MAX);
+        let draw = self
+            .rng
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_u64();
+        Some(Duration::from_millis(1 + draw % max.max(1)))
+    }
+
+    /// Before delivering a batch of watch events: whether the stream ends instead.
+    pub(crate) fn watch_dropped(&self) -> bool {
+        self.chance(self.faults.watch_drops)
     }
 
     /// Whether a write is rejected instead of being tried, and how.

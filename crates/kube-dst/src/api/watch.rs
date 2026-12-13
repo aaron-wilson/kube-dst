@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,8 +17,10 @@ use tokio::time::Instant;
 use super::registry::ResourceType;
 use super::response::{self, ResponseBody};
 use crate::cluster::Cluster;
+use crate::faults::FaultLayer;
 use crate::selector::Selection;
 use crate::store::{EventKind, Gvk, StoreEvent};
+use crate::trace::Trace;
 
 /// Server-side watch duration when the client sends no `timeoutSeconds`. Real
 /// servers pick a random value of at least 30 minutes; a fixed one keeps runs
@@ -35,6 +38,10 @@ struct Follow {
     pending: VecDeque<Bytes>,
     selection: Selection,
     deadline: Instant,
+    faults: Option<Arc<FaultLayer>>,
+    trace: Option<(Trace, Arc<str>)>,
+    /// Set once the stream has said its last word; it ends when `pending` is empty.
+    ended: bool,
 }
 
 pub(crate) fn watch(
@@ -43,6 +50,8 @@ pub(crate) fn watch(
     namespace: Option<&str>,
     query: &BTreeMap<String, String>,
     selection: Selection,
+    faults: Option<Arc<FaultLayer>>,
+    trace: Option<(Trace, Arc<str>)>,
 ) -> Response<ResponseBody> {
     let from = match query.get("resourceVersion").map(String::as_str) {
         None | Some("" | "0") => None,
@@ -60,8 +69,32 @@ pub(crate) fn watch(
     };
     let streaming_list = query.get("sendInitialEvents").is_some_and(|v| v == "true");
 
-    let (seen, pending) = cluster.read(|store| match from {
-        Some(rv) => (rv, VecDeque::new()),
+    let (seen, pending, ended) = cluster.read(|store| match from {
+        // A real server answers a watch from a forgotten version with an
+        // ERROR event in an otherwise normal stream, not an HTTP error.
+        Some(rv) if rv < store.compacted_through() => {
+            let gone = error_line(
+                410,
+                "Expired",
+                &format!(
+                    "too old resource version: {rv} ({})",
+                    store.compacted_through()
+                ),
+            );
+            (rv, VecDeque::from([gone]), true)
+        }
+        Some(rv) if rv > store.resource_version() => {
+            let message = format!(
+                "Timeout: Too large resource version: {rv}, current: {}",
+                store.resource_version()
+            );
+            (
+                rv,
+                VecDeque::from([error_line(504, "Timeout", &message)]),
+                true,
+            )
+        }
+        Some(rv) => (rv, VecDeque::new(), false),
         // Without a version the watch starts with the current state, sent as
         // synthetic ADDED events, then follows from the current version.
         None => {
@@ -76,7 +109,7 @@ pub(crate) fn watch(
             if streaming_list {
                 lines.push_back(initial_events_end(rt, current));
             }
-            (current, lines)
+            (current, lines, false)
         }
     });
 
@@ -88,6 +121,9 @@ pub(crate) fn watch(
         pending,
         selection,
         deadline: Instant::now() + timeout,
+        faults,
+        trace,
+        ended,
     };
     let frames = stream::unfold(follow, next_frame);
     let mut reply = Response::new(StreamBody::new(frames).boxed_unsync());
@@ -97,10 +133,21 @@ pub(crate) fn watch(
     reply
 }
 
+impl Follow {
+    fn note(&self, fault: &str) {
+        if let Some((trace, client)) = &self.trace {
+            trace.record(json!({ "client": &**client, "fault": fault }));
+        }
+    }
+}
+
 async fn next_frame(mut f: Follow) -> Option<(Result<Frame<Bytes>, Infallible>, Follow)> {
     loop {
         if let Some(bytes) = f.pending.pop_front() {
             return Some((Ok(Frame::data(bytes)), f));
+        }
+        if f.ended {
+            return None;
         }
         // Register for the next change before reading, so a change landing
         // after the read still wakes the wait below.
@@ -108,16 +155,34 @@ async fn next_frame(mut f: Follow) -> Option<(Result<Frame<Bytes>, Infallible>, 
         let changed = cluster.changes().notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
-        let (lines, version) = f.cluster.read(|store| {
+        let (lines, version, oldest) = f.cluster.read(|store| {
             let lines: Vec<Bytes> = store
                 .events_since(f.seen, &f.gvk, f.namespace.as_deref())
                 .filter_map(|e| as_seen_through(&f.selection, e))
                 .map(|(kind, obj)| line(kind, obj))
                 .collect();
-            (lines, store.resource_version())
+            (lines, store.resource_version(), store.compacted_through())
         });
+        if f.seen < oldest {
+            // History this watch still needed was compacted while it lagged.
+            let message = format!("too old resource version: {} ({oldest})", f.seen);
+            f.pending.push_back(error_line(410, "Expired", &message));
+            f.ended = true;
+            continue;
+        }
         f.seen = f.seen.max(version);
         if !lines.is_empty() {
+            if let Some(faults) = &f.faults {
+                if faults.watch_dropped() {
+                    f.note(&format!("watch of {} dropped", f.gvk.kind));
+                    return None;
+                }
+                if let Some(delay) = faults.watch_delay() {
+                    let ms = delay.as_millis();
+                    f.note(&format!("watch of {} delayed {ms} ms", f.gvk.kind));
+                    tokio::time::sleep(delay).await;
+                }
+            }
             f.pending.extend(lines);
             continue;
         }
@@ -155,6 +220,20 @@ fn line(kind: &str, object: &Value) -> Bytes {
         serde_json::to_vec(&json!({ "type": kind, "object": object })).unwrap_or_default();
     bytes.push(b'\n');
     Bytes::from(bytes)
+}
+
+/// A watch `ERROR` event carrying a `Status`.
+fn error_line(code: u16, reason: &str, message: &str) -> Bytes {
+    let status = json!({
+        "kind": "Status",
+        "apiVersion": "v1",
+        "metadata": {},
+        "status": "Failure",
+        "message": message,
+        "reason": reason,
+        "code": code,
+    });
+    line("ERROR", &status)
 }
 
 fn initial_events_end(rt: &ResourceType, resource_version: u64) -> Bytes {

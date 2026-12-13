@@ -7,6 +7,7 @@
 mod clock;
 mod error;
 mod events;
+mod history;
 mod key;
 mod lifecycle;
 mod meta;

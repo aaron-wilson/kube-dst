@@ -128,3 +128,64 @@ async fn watch_rejects_a_malformed_version() {
         Ok(_) => panic!("expected a 400 Status, got a stream"),
     }
 }
+
+/// A watch from a compacted version gets an `ERROR` event with code 410 and the
+/// stream ends, as from a real API server; kube's watcher re-lists after it.
+#[tokio::test]
+async fn a_watch_from_a_compacted_version_is_gone_and_the_watcher_relists() {
+    let mut registry = Registry::new();
+    registry.register::<ConfigMap>();
+    let cluster = Cluster::new(0);
+    let api: Api<ConfigMap> = Api::namespaced(
+        ApiServer::new(cluster.clone(), registry).client("default"),
+        "default",
+    );
+    let pp = PostParams::default();
+    for name in ["a", "b", "c"] {
+        api.create(&pp, &config_map(name)).await.unwrap();
+    }
+    cluster.with(|store, _| store.compact(2));
+
+    let mut stream = api
+        .watch(&WatchParams::default(), "1")
+        .await
+        .unwrap()
+        .boxed();
+    match stream.try_next().await {
+        Ok(Some(WatchEvent::Error(status))) => assert_eq!(status.code, 410),
+        other => panic!("expected a 410 ERROR event, got {other:?}"),
+    }
+    assert!(stream.try_next().await.unwrap().is_none());
+
+    let mut events = watcher::watcher(api.clone(), watcher::Config::default()).boxed();
+    let mut seen = Vec::new();
+    while seen.last().map(String::as_str) != Some("InitDone") {
+        seen.push(describe(&events.try_next().await.unwrap().unwrap()));
+    }
+    assert_eq!(
+        seen,
+        [
+            "Init",
+            "InitApply a",
+            "InitApply b",
+            "InitApply c",
+            "InitDone"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_exact_list_returns_the_past() {
+    let api: Api<ConfigMap> = Api::namespaced(client(), "default");
+    let pp = PostParams::default();
+    let first = api.create(&pp, &config_map("a")).await.unwrap();
+    api.create(&pp, &config_map("b")).await.unwrap();
+    let rv = first.metadata.resource_version.unwrap();
+    let lp = kube::api::ListParams::default()
+        .at(&rv)
+        .matching(kube::api::VersionMatch::Exact);
+    let past = api.list(&lp).await.unwrap();
+    let names: Vec<String> = past.items.iter().map(ResourceExt::name_any).collect();
+    assert_eq!(names, ["a"]);
+    assert_eq!(past.metadata.resource_version, Some(rv));
+}

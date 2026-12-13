@@ -182,11 +182,52 @@ Every decision is written to the trace next to the request it hit.
 | Injected `429 TooManyRequests` | a write is rejected without being tried | API priority and fairness throttling |
 | Injected `500 InternalError` | a write is rejected without being tried | etcd or API server trouble |
 
+Read and watch faults model the caches between a controller and etcd:
+
+| Fault | What happens | Real-world cause it models |
+|---|---|---|
+| Stale read | a read that allows a cached answer (`resourceVersion=0`, or "not older than N") is served from a state that really existed, up to 30 resourceVersions back by default | the API server's watch cache lagging etcd, HA API servers |
+| Watch delay | a batch of watch events is held back, order preserved | slow watchers, a busy API server |
+| Watch drop | a watch stream ends before its timeout | connection resets, API server restarts |
+| Compaction | history older than one period is forgotten; resuming from it is `410 Gone` | etcd compaction |
+
+Past states are not invented. Every change in the event log keeps the object
+as it was before, so the state at any version still in the log is rebuilt by
+undoing the changes after it. A consistent read, one with no
+`resourceVersion`, is never stale, because a real API server sends it to etcd.
+
 Injected errors never apply the write: they model a request the server turned
 away, not one whose answer was lost. With conflicts at 10%, throttling at 5% and
 server errors at 5%, the example operator retried through every injected error
 on seeds 0–19 and each Backup still got exactly one Job. These faults alone do
 not expose its planted duplicate-Job bug, which needs a stale view to trigger.
+
+## Bugs found
+
+### Duplicate Job under a stale cache (planted)
+
+The example operator's first planted bug: it looks for its Backup's Job with a
+list that may be answered from cache (`resourceVersion=0`), and creates a Job
+with `generateName` when it finds none. The default fault-free run, and the runs
+with injected write errors, never show it. With stale reads at 30%, watch drops
+at 5%, watch delays at 10% and compaction every 10 seconds, 42 of seeds 0–99
+broke "at most one Job per Backup". Seed `0x2`, from the trace:
+
+```
+{"change":"ADDED","object":"Job default/nightly-6lsh8","rv":3,"t_ms":35}
+{"client":"backup","request":"POST /apis/batch/v1/namespaces/default/jobs?","status":201,"t_ms":35}
+{"client":"backup","fault":"watch of Backup dropped","t_ms":45}
+{"client":"backup","request":"PUT /apis/backup.example.com/v1/namespaces/default/backups/nightly/status?","status":409,"t_ms":52}
+{"client":"backup","fault":"stale read at rv 0","request":"GET /apis/batch/v1/namespaces/default/jobs?&labelSelector=backup.example.com%2Fbackup%3Dnightly&resourceVersion=0&resourceVersionMatch=NotOlderThan","status":200,"t_ms":55}
+{"change":"ADDED","object":"Job default/nightly-qvdck","rv":5,"t_ms":64}
+{"step":5,"t_ms":64,"violated":"at most one Job per Backup"}
+```
+
+The first reconcile creates `nightly-6lsh8`. The Backup watch drops, so the
+next reconcile works from an old copy of the Backup and its status write
+conflicts. The retry lists Jobs from cache, gets a state from before
+`nightly-6lsh8` existed, and creates `nightly-qvdck`. A fixed Job name would
+have turned the second create into a harmless `409 AlreadyExists`.
 
 ## Fidelity matrix
 
@@ -215,7 +256,9 @@ yet.
 | Watch from a version, or from current state | ✓ | Replayed from the event log, then followed live; ends at `timeoutSeconds`. |
 | Streaming lists (`sendInitialEvents`) | ✓ | Initial `ADDED` events, then the initial-events-end bookmark. |
 | Periodic watch bookmarks | ✗ | Not sent; clients resume from the last event's version instead. |
-| `410 Gone` / event-log compaction | ✗ | The log is never compacted, so old versions always replay. |
+| `410 Gone` / event-log compaction | ✓ | Opt-in periodic compaction keeps one period of history. A watch from a forgotten version gets an `ERROR` event with code 410, then the stream ends; an exact list gets HTTP 410. |
+| List and get `resourceVersion` semantics | ✓ | Unset: consistent read. `0`: any state, possibly stale. `N` / `NotOlderThan`: at least N. `Exact`: exactly N. A version newer than the store is `504 Timeout` at once; a real server first waits about three seconds for its cache. |
+| Watch from a version newer than the store | ✓ | An `ERROR` event with code 504, then the stream ends. |
 | List pagination (`limit`, `continue`) | ✗ | `limit` is ignored; every list returns all matches in one page. |
 | Status subresource | ✓ | For kinds registered with one: `GET` and `PUT` on `/status`; the main endpoint ignores `status`, the status endpoint ignores everything else. A custom resource is registered with its `CustomResourceDefinition`, which says whether it has one. |
 | Other subresources (`/scale`, `/finalize`, ...) | ✗ | `404 NotFound`. |

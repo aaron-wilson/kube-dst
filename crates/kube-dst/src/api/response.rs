@@ -109,6 +109,7 @@ pub(crate) fn store_error(rt: &ResourceType, err: &StoreError) -> Response<Respo
             Some(details(&key.name)),
         ),
         StoreError::BadRequest(message) => bad_request(message),
+        StoreError::Gone { .. } => status(StatusCode::GONE, "Expired", &err.to_string(), None),
         StoreError::Invalid(message) => status(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Invalid",

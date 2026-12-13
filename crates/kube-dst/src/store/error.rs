@@ -21,6 +21,14 @@ pub enum StoreError {
     /// The body is malformed or contradicts the request URL (HTTP 400, reason `BadRequest`).
     #[error("bad request: {0}")]
     BadRequest(String),
+    /// The requested version has been compacted away (HTTP 410, reason `Expired`).
+    #[error("too old resource version: {requested} ({oldest})")]
+    Gone {
+        /// The version asked for.
+        requested: u64,
+        /// The oldest version still available.
+        oldest: u64,
+    },
     /// The body is well-formed but not an acceptable object (HTTP 422, reason `Invalid`).
     #[error("invalid object: {0}")]
     Invalid(String),

@@ -74,9 +74,12 @@ async fn reconcile(backup: Arc<Backup>, ctx: Arc<Context>) -> Result<Action, Err
         .await?;
 
     let job_api: Api<Job> = Api::namespaced(ctx.client.clone(), &namespace);
-    let listed = job_api
-        .list(&ListParams::default().labels(&jobs::selector(&backup)))
-        .await?;
+    // `match_any` lets the API server answer from its cache instead of etcd,
+    // a common way to keep an operator's load down. The answer may be stale.
+    let lookup = ListParams::default()
+        .labels(&jobs::selector(&backup))
+        .match_any();
+    let listed = job_api.list(&lookup).await?;
     let owned = jobs::owned_by(&backup, &listed.items);
     let phase = if owned.is_empty() {
         job_api.create(&params, &jobs::for_backup(&backup)).await?;
