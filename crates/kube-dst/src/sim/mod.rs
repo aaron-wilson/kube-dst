@@ -3,10 +3,12 @@
 mod report;
 mod run;
 mod supervisor;
+mod sweep;
 
-pub use report::{Failure, Report};
+pub use report::{Failure, Replay, Report};
 pub(crate) use supervisor::CrashSwitch;
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,7 +41,7 @@ impl Sim {
             quiet_for: Duration::from_secs(5),
             settle_within: Duration::from_secs(120),
             faults: Faults::default(),
-            seed: 0,
+            seeds: 0..1,
             duration: Duration::from_secs(60),
             namespace: "default".to_owned(),
         }
@@ -59,7 +61,7 @@ pub struct SimBuilder {
     pub(crate) quiet_for: Duration,
     pub(crate) settle_within: Duration,
     pub(crate) faults: Faults,
-    pub(crate) seed: u64,
+    pub(crate) seeds: Range<u64>,
     pub(crate) duration: Duration,
     pub(crate) namespace: String,
 }
@@ -72,7 +74,7 @@ impl std::fmt::Debug for SimBuilder {
             .field("always", &self.always.len())
             .field("eventually", &self.eventually.len())
             .field("externals", &self.externals.len())
-            .field("seed", &self.seed)
+            .field("seeds", &self.seeds)
             .field("duration", &self.duration)
             .finish_non_exhaustive()
     }
@@ -173,7 +175,15 @@ impl SimBuilder {
 
     /// The seed that decides every random choice. Defaults to 0.
     pub fn seed(mut self, seed: u64) -> Self {
-        self.seed = seed;
+        self.seeds = seed..seed.saturating_add(1);
+        self
+    }
+
+    /// Runs every seed in `seeds`, stopping at the first failure. Setting
+    /// `KUBE_DST_SEED` overrides this and runs that one seed, which is how a
+    /// failure is replayed.
+    pub fn seeds(mut self, seeds: Range<u64>) -> Self {
+        self.seeds = seeds;
         self
     }
 
@@ -190,8 +200,8 @@ impl SimBuilder {
         self
     }
 
-    /// Runs the world once and panics with the failure report if an invariant
-    /// breaks.
+    /// Runs the world for each seed and panics with the failure report (seed,
+    /// invariant, replay command, saved trace) if an invariant breaks.
     #[expect(clippy::panic, reason = "a test harness reports failure by panicking")]
     pub fn run(&self) -> Report {
         match self.try_run() {
@@ -200,8 +210,9 @@ impl SimBuilder {
         }
     }
 
-    /// Runs the world once from its seed.
+    /// Runs the world for each seed; returns the first failure, or the last
+    /// seed's report.
     pub fn try_run(&self) -> Result<Report, Failure> {
-        run::run(self, self.seed)
+        sweep::sweep(self)
     }
 }

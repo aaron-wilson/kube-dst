@@ -10,6 +10,7 @@
 pub mod actors;
 pub mod api;
 pub mod cluster;
+mod config;
 mod external;
 mod faults;
 mod invariants;
@@ -24,6 +25,6 @@ pub use api::{ApiServer, Registry};
 pub use cluster::Cluster;
 pub use external::ExternalService;
 pub use faults::Faults;
-pub use sim::{Failure, Report, Sim, SimBuilder};
+pub use sim::{Failure, Replay, Report, Sim, SimBuilder};
 pub use trace::Trace;
 pub use world::{World, gvk_of};

@@ -114,6 +114,22 @@ Sim::builder()
     .run();
 ```
 
+A test usually runs a world over a range of seeds (`.seeds(0..100)`), stopping
+at the first failure. The report names the seed, its place in the sweep, the
+broken invariant, the step and virtual time, a command that replays exactly
+that seed, and a saved JSON-lines trace:
+
+```
+FAIL seed=0x2 (3/100): "at most one Job per Backup" violated at step 5 (virtual t=0.1s)
+  replay:  KUBE_DST_SEED=0x2 cargo test backup_operator_is_safe
+  trace:   target/kube-dst/0x2.trace.jsonl
+```
+
+`KUBE_DST_SEED` overrides the test's seed range, so the replay runs that one
+seed and nothing else; `KUBE_DST_TRACE_DIR` moves the traces. The test name in
+the replay command comes from the test harness, which names each test's thread
+after the test.
+
 A run has two phases. In the first, faults are on for a fixed span of virtual
 time and `always` invariants are checked after every change. In the second,
 every fault but latency is off, and the run waits until the world settles:

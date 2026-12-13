@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::cluster::Cluster;
@@ -34,17 +35,63 @@ pub struct Failure {
     pub at: Duration,
     /// Everything that happened up to the end of the run, as JSON lines.
     pub trace: Vec<String>,
+    /// Which seed of the sweep failed, counting from 1, and how many there were.
+    pub position: (u64, u64),
+    /// How to replay the failure, once the sweep has filled it in.
+    pub replay: Option<Box<Replay>>,
+}
+
+/// What a person needs to replay a failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replay {
+    /// The test that ran the sweep, when it ran under the test harness.
+    pub test: Option<String>,
+    /// Where the trace was saved, if it could be.
+    pub trace_file: Option<PathBuf>,
 }
 
 impl fmt::Display for Failure {
+    /// The first line says what broke; the next say how to replay it and
+    /// where the trace is.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (n, total) = self.position;
         write!(
             f,
-            "FAIL seed={:#x}: \"{}\" violated at step {} (virtual t={:.1}s)",
+            "FAIL seed={:#x} ({n}/{total}): \"{}\" violated at step {} (virtual t={:.1}s)",
             self.seed,
             self.invariant,
             self.step,
             self.at.as_secs_f64()
-        )
+        )?;
+        let replay = self.replay.as_deref();
+        let test = replay.and_then(|r| r.test.as_deref()).unwrap_or("");
+        write!(
+            f,
+            "\n  replay:  KUBE_DST_SEED={:#x} cargo test {test}",
+            self.seed
+        )?;
+        match replay.and_then(|r| r.trace_file.as_ref()) {
+            Some(path) => write!(f, "\n  trace:   {}", path.display()),
+            None => write!(
+                f,
+                "\n  trace:   (not saved; {} lines in the report)",
+                self.trace.len()
+            ),
+        }
+    }
+}
+
+impl Failure {
+    /// A failure to even start, which no seed can fix.
+    pub(crate) fn setup(seed: u64, problem: String) -> Self {
+        Self {
+            seed,
+            invariant: problem,
+            step: 0,
+            at: Duration::ZERO,
+            trace: Vec::new(),
+            position: (1, 1),
+            replay: None,
+        }
     }
 }

@@ -167,6 +167,50 @@ fn injected_write_errors_are_retried_through() {
     assert!(injected > 20, "only {injected} faults injected");
 }
 
+/// A short sweep under write faults that the operator handles correctly.
+#[test]
+fn a_short_sweep_under_write_faults_passes() {
+    let scheduler = Arc::new(FakeScheduler::default());
+    let faults = Faults::default().conflicts(0.1).server_errors(0.05);
+    deleted_after_20s(world(&scheduler, &["nightly"]))
+        .faults(faults)
+        .seeds(0..30)
+        .run();
+}
+
+/// A sweep stops at the first failing seed and says how to replay it.
+#[test]
+fn a_failing_sweep_reports_the_seed_the_replay_command_and_the_trace() {
+    let scheduler = Arc::new(FakeScheduler::default());
+    let failure = world(&scheduler, &["nightly"])
+        .faults(stale_world_faults())
+        .seeds(0..100)
+        .try_run()
+        .unwrap_err();
+    assert_eq!((failure.seed, failure.position), (0x2, (3, 100)));
+    let report = failure.to_string();
+    assert!(
+        report.starts_with(
+            "FAIL seed=0x2 (3/100): \"at most one Job per Backup\" violated at step 5"
+        )
+    );
+    assert!(report.contains(
+        "replay:  KUBE_DST_SEED=0x2 cargo test a_failing_sweep_reports_the_seed_the_replay_command_and_the_trace"
+    ));
+    let saved = failure
+        .replay
+        .as_ref()
+        .and_then(|r| r.trace_file.clone())
+        .unwrap();
+    assert!(
+        saved.ends_with("kube-dst/0x2.trace.jsonl"),
+        "{}",
+        saved.display()
+    );
+    let lines = std::fs::read_to_string(&saved).unwrap();
+    assert_eq!(lines.lines().count(), failure.trace.len());
+}
+
 /// The planted duplicate-Job bug: under stale reads and watch faults, a
 /// reconcile that reads its Jobs from a stale cache creates a second one. Seed
 /// 0x2 is the first seed that shows it.

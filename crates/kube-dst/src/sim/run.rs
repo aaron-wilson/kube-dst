@@ -24,13 +24,10 @@ pub(super) fn run(world: &SimBuilder, seed: u64) -> Result<Report, Failure> {
         .build();
     match runtime {
         Ok(runtime) => runtime.block_on(simulate(world, seed)),
-        Err(error) => Err(Failure {
+        Err(error) => Err(Failure::setup(
             seed,
-            invariant: format!("the simulator starts: {error}"),
-            step: 0,
-            at: Duration::ZERO,
-            trace: Vec::new(),
-        }),
+            format!("the simulator starts: {error}"),
+        )),
     }
 }
 
@@ -117,6 +114,8 @@ async fn simulate(world: &SimBuilder, seed: u64) -> Result<Report, Failure> {
             step: broken.step,
             at: Duration::from_millis(broken.t_ms),
             trace: trace.lines(),
+            position: (1, 1),
+            replay: None,
         }),
         None => Ok(Report {
             seed,
