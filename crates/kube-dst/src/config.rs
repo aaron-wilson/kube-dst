@@ -11,7 +11,14 @@ pub(crate) struct Config {
     /// `KUBE_DST_TRACE_DIR`: where failing traces are written. Defaults to
     /// `target/kube-dst` in the workspace (the directory holding `Cargo.lock`).
     pub trace_dir: PathBuf,
+    /// `KUBE_DST_CONFORMANCE`: the plain-HTTP URL of a real API server to run
+    /// the conformance spec against, such as one `kubectl proxy` serves; `1`
+    /// means `kubectl proxy`'s default address. Unset, empty or `0`: none.
+    pub conformance: Option<String>,
 }
+
+/// Where `kubectl proxy` listens by default.
+const KUBECTL_PROXY: &str = "http://127.0.0.1:8001";
 
 impl Config {
     pub(crate) fn load() -> Result<Self, String> {
@@ -33,7 +40,21 @@ impl Config {
             Some(dir) => PathBuf::from(dir),
             None => default_trace_dir(),
         };
-        Ok(Self { seed, trace_dir })
+        let conformance = match env("KUBE_DST_CONFORMANCE")?.as_deref().map(str::trim) {
+            None | Some("" | "0") => None,
+            Some("1") => Some(KUBECTL_PROXY.to_owned()),
+            Some(url) if url.starts_with("http://") => Some(url.to_owned()),
+            Some(other) => {
+                return Err(format!(
+                    "KUBE_DST_CONFORMANCE must be 1 or an http:// URL (for example from kubectl proxy), got {other:?}"
+                ));
+            }
+        };
+        Ok(Self {
+            seed,
+            trace_dir,
+            conformance,
+        })
     }
 }
 
@@ -92,5 +113,13 @@ mod tests {
         assert!(with(&[]).unwrap().trace_dir.ends_with("target/kube-dst"));
         assert!(with(&[("KUBE_DST_SEED", "nope")]).is_err());
         assert!(with(&[("KUBE_DST_TRACE_DIR", " ")]).is_err());
+        let proxy = |value| with(&[("KUBE_DST_CONFORMANCE", value)]).map(|c| c.conformance);
+        assert_eq!(proxy("1"), Ok(Some("http://127.0.0.1:8001".to_owned())));
+        assert_eq!(proxy("0"), Ok(None));
+        assert_eq!(
+            proxy("http://localhost:9000"),
+            Ok(Some("http://localhost:9000".to_owned()))
+        );
+        assert!(proxy("https://cluster.example").is_err());
     }
 }

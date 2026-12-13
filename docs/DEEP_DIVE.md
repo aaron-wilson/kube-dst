@@ -176,7 +176,18 @@ API-server behavior is checked by a conformance spec: plain async functions that
 take any `kube::Client` and assert on observable behavior (create, read, list,
 replace with a stale version, delete, naming, custom resources, cluster-scoped
 kinds). The simulator must pass the same functions a real cluster passes, which
-keeps "the simulator says so" honest.
+keeps "the simulator says so" honest. The same checks run against a real API
+server when `KUBE_DST_CONFORMANCE` points at one, each in a fresh namespace;
+they reach it through `kubectl proxy`, so the test client needs no credentials
+or TLS of its own:
+
+```sh
+kubectl proxy --port 8001 &
+KUBE_DST_CONFORMANCE=1 cargo test -p kube-dst --test real_cluster
+```
+
+Any check that fails there marks a difference to fix in the simulator or to add
+to the fidelity matrix below.
 
 ## Determinism
 
