@@ -151,6 +151,34 @@ fn stale_reads_expose_the_planted_duplicate_job_bug() {
     );
 }
 
+/// The planted leaked-registration bug: the operator drops its finalizer
+/// before unregistering, so a crash between the two loses the registration
+/// for good. Seed 0x1 is the first seed that shows it.
+#[test]
+fn a_crash_while_releasing_exposes_the_planted_leaked_registration() {
+    let scheduler = Arc::new(FakeScheduler::default());
+    let report = world(&scheduler, &["nightly"])
+        .actor(actors::delete_after::<Backup>(
+            Duration::from_secs(20),
+            Some("default"),
+            "nightly",
+        ))
+        .faults(Faults::default().crash_restarts(0.05))
+        .seed(0x1)
+        .run();
+    assert!(report.inspect(|world| world.list::<Backup>().is_empty()));
+    assert!(
+        scheduler.registrations().contains_key("default/nightly"),
+        "the registration outlived its Backup"
+    );
+    let crash = report
+        .trace
+        .iter()
+        .position(|l| l.contains("crash before the response was seen"))
+        .unwrap();
+    assert!(report.trace[crash - 1].contains("PUT /apis/backup.example.com"));
+}
+
 fn stale_world_faults() -> Faults {
     Faults::default()
         .stale_reads(0.3)

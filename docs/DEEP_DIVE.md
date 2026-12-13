@@ -190,6 +190,7 @@ Read and watch faults model the caches between a controller and etcd:
 | Watch delay | a batch of watch events is held back, order preserved | slow watchers, a busy API server |
 | Watch drop | a watch stream ends before its timeout | connection resets, API server restarts |
 | Compaction | history older than one period is forgotten; resuming from it is `410 Gone` | etcd compaction |
+| Crash and restart | after a request, the controller's process may die before it sees the answer; it restarts from its factory after a second, with empty caches | OOM kill, node drain, rollout |
 
 Past states are not invented. Every change in the event log keeps the object
 as it was before, so the state at any version still in the log is rebuilt by
@@ -228,6 +229,31 @@ next reconcile works from an old copy of the Backup and its status write
 conflicts. The retry lists Jobs from cache, gets a state from before
 `nightly-6lsh8` existed, and creates `nightly-qvdck`. A fixed Job name would
 have turned the second create into a harmless `409 AlreadyExists`.
+
+### Leaked registration after a crash (planted)
+
+The example operator's second planted bug: when a Backup is deleted it removes
+its finalizer first and unregisters from the external scheduler second. With
+controller crashes at 5% per request and the Backup deleted 20 seconds in, 6 of
+seeds 0–99 ended with the Backup gone and its registration still in the
+scheduler. Seed `0x1`, from the trace:
+
+```
+{"actor":"delete-nightly","detail":"nightly","event":"deleted","t_ms":20000}
+{"change":"MODIFIED","object":"Backup default/nightly","rv":8,"t_ms":20003}
+{"change":"DELETED","object":"Backup default/nightly","rv":9,"t_ms":20003}
+{"change":"DELETED","object":"Job default/nightly-q5q7f","rv":10,"t_ms":20003}
+{"client":"backup","request":"PUT /apis/backup.example.com/v1/namespaces/default/backups/nightly?","status":200,"t_ms":20003}
+{"fault":"crash before the response was seen","t_ms":20003}
+{"client":"backup","event":"crashed","incarnation":1,"t_ms":20003}
+{"client":"backup","event":"restarted","t_ms":21003}
+```
+
+The `PUT` that drops the finalizer is the last thing the operator does: the
+API server completes the deletion (and collects the Job), the process dies
+before it sees the answer, and the restarted process finds no Backup and
+therefore nothing to clean up. Unregistering first, idempotently, closes the
+window.
 
 ## Fidelity matrix
 
@@ -297,6 +323,16 @@ yet.
   the `resourceVersion` precondition, server-owned fields, and the status
   subresource split. kube-dst applies the patch to a copy and sends the result
   through the same update path as `PUT`, so patch and replace cannot drift apart.
+- **A crash must happen where the process is, not where the scheduler is.**
+  tower's `Buffer` hands the response future back to the caller, so the code
+  that answers a request runs inside the controller's own task. Aborting that
+  task "right after the response" is too late: it keeps running until its next
+  real suspension point, which can be after the very step the crash was meant
+  to interrupt. kube-dst instead never completes the request whose response the
+  dead process must not see. The same trap makes in-process fakes of external
+  services dangerous: one that completes without ever yielding hides every
+  crash that could land during the call, so the example's fake scheduler waits
+  a few virtual milliseconds per call, like the network round trip it replaces.
 - **Refuse what you do not simulate.** Silently accepting a request the simulator
   does not model (a dry run, a label selector, a patch type) produces a test that passes for the
   wrong reason. A clear error is a better simulator than a plausible lie.

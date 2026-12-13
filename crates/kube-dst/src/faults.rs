@@ -22,6 +22,8 @@ pub struct Faults {
     pub(crate) max_watch_delay: Duration,
     pub(crate) watch_drops: f64,
     pub(crate) compaction: Option<Duration>,
+    pub(crate) crash_restarts: f64,
+    pub(crate) restart_after: Duration,
 }
 
 impl Default for Faults {
@@ -38,6 +40,8 @@ impl Default for Faults {
             max_watch_delay: Duration::from_secs(2),
             watch_drops: 0.0,
             compaction: None,
+            crash_restarts: 0.0,
+            restart_after: Duration::from_secs(1),
         }
     }
 }
@@ -121,6 +125,20 @@ impl Faults {
     /// period. Watches resuming from older versions get `410 Gone`.
     pub fn compaction(mut self, every: Duration) -> Self {
         self.compaction = Some(every);
+        self
+    }
+
+    /// After each request a controller makes, the chance that its process
+    /// dies before it sees the response. It restarts from its factory, with
+    /// empty caches, after `restart_after` (one second by default).
+    pub fn crash_restarts(mut self, rate: f64) -> Self {
+        self.crash_restarts = clamp(rate);
+        self
+    }
+
+    /// How long a crashed controller stays down.
+    pub fn restart_after(mut self, delay: Duration) -> Self {
+        self.restart_after = delay;
         self
     }
 
@@ -217,6 +235,11 @@ impl FaultLayer {
     /// Before delivering a batch of watch events: whether the stream ends instead.
     pub(crate) fn watch_dropped(&self) -> bool {
         self.chance(self.faults.watch_drops)
+    }
+
+    /// After a request: whether the controller that made it dies now.
+    pub(crate) fn crashed(&self) -> bool {
+        self.chance(self.faults.crash_restarts)
     }
 
     /// Whether a write is rejected instead of being tried, and how.

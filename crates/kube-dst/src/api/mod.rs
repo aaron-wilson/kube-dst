@@ -23,6 +23,7 @@ use tower::Service;
 use crate::cluster::Cluster;
 use crate::faults::FaultLayer;
 use crate::selector::Selection;
+use crate::sim::CrashSwitch;
 use crate::store::PatchTarget;
 use crate::trace::Trace;
 use handlers::Addressed;
@@ -38,6 +39,8 @@ pub struct ApiServer {
     trace: Option<(Trace, Arc<str>)>,
     /// Latency and injected errors for this server's clients.
     faults: Option<Arc<FaultLayer>>,
+    /// Tripped when a crash is drawn for the process using this server.
+    crash: Option<Arc<CrashSwitch>>,
 }
 
 impl ApiServer {
@@ -53,6 +56,7 @@ impl ApiServer {
             registry: Arc::new(registry),
             trace: None,
             faults: None,
+            crash: None,
         }
     }
 
@@ -60,6 +64,14 @@ impl ApiServer {
     pub(crate) fn with_faults(&self, faults: Arc<FaultLayer>) -> Self {
         Self {
             faults: Some(faults),
+            ..self.clone()
+        }
+    }
+
+    /// The same server, for a process that dies when `switch` is tripped.
+    pub(crate) fn crashable(&self, switch: Arc<CrashSwitch>) -> Self {
+        Self {
+            crash: Some(switch),
             ..self.clone()
         }
     }
@@ -204,10 +216,12 @@ impl Service<Request<kube::client::Body>> for ApiServer {
             json!({ "client": &**client, "request": format!("{} {target}", request.method()) })
         });
         let trace = server.trace.as_ref().map(|(trace, _)| trace.clone());
+        let crash = server.crash.clone();
         let is_write = request.method() != Method::GET;
+        let faults = server.faults.clone();
         Box::pin(async move {
             let mut injected = None;
-            if let Some(faults) = &server.faults {
+            if let Some(faults) = &faults {
                 tokio::time::sleep(faults.latency()).await;
                 injected = faults.injected().filter(|_| is_write);
             }
@@ -215,7 +229,7 @@ impl Service<Request<kube::client::Body>> for ApiServer {
                 Some(fault) => response::injected(fault),
                 None => server.handle(request).await,
             };
-            if let (Some(trace), Some(mut line)) = (trace, line) {
+            if let (Some(trace), Some(mut line)) = (&trace, line) {
                 line["status"] = response.status().as_u16().into();
                 if let Some(fault) = injected {
                     line["fault"] = format!("{fault:?}").into();
@@ -224,6 +238,20 @@ impl Service<Request<kube::client::Body>> for ApiServer {
                     line["fault"] = format!("stale read at rv {version}").into();
                 }
                 trace.record(line);
+            }
+            if let (Some(faults), Some(switch)) = (&faults, &crash)
+                && faults.crashed()
+            {
+                // The request took effect, but the process that sent it is
+                // dead and must not see the answer. tower's Buffer runs this
+                // future inside the caller's own task, so returning would let
+                // the controller carry on until its next real await; never
+                // answering stops it here, and the supervisor aborts it.
+                if let Some(trace) = &trace {
+                    trace.record(json!({ "fault": "crash before the response was seen" }));
+                }
+                switch.trip();
+                std::future::pending::<()>().await;
             }
             Ok(response)
         })

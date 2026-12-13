@@ -45,6 +45,12 @@ impl FakeScheduler {
     }
 }
 
+/// The round trip to the real service, which a fake must not skip: a call that
+/// completes without ever yielding hides every crash that could land during it.
+async fn remote_call() {
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+}
+
 impl Scheduler for FakeScheduler {
     fn register<'a>(
         &'a self,
@@ -52,6 +58,7 @@ impl Scheduler for FakeScheduler {
         schedule: &'a str,
     ) -> BoxFuture<'a, Result<(), SchedulerError>> {
         Box::pin(async move {
+            remote_call().await;
             self.lock().insert(backup.to_owned(), schedule.to_owned());
             Ok(())
         })
@@ -59,6 +66,7 @@ impl Scheduler for FakeScheduler {
 
     fn unregister<'a>(&'a self, backup: &'a str) -> BoxFuture<'a, Result<(), SchedulerError>> {
         Box::pin(async move {
+            remote_call().await;
             self.lock().remove(backup);
             Ok(())
         })

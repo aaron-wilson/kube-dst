@@ -2,8 +2,10 @@
 
 mod report;
 mod run;
+mod supervisor;
 
 pub use report::{Failure, Report};
+pub(crate) use supervisor::CrashSwitch;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +19,7 @@ use crate::faults::Faults;
 use crate::invariants::Check;
 use crate::world::World;
 
-type Factory = Arc<dyn Fn(kube::Client) -> BoxFuture<'static, ()> + Send + Sync>;
+pub(crate) type Factory = Arc<dyn Fn(kube::Client) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Deterministic simulation of controllers against a simulated API server.
 #[derive(Debug, Clone, Copy)]

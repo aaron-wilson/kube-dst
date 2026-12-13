@@ -5,6 +5,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 use serde_json::json;
 
+use super::supervisor::{Supervised, supervise};
 use super::{Failure, Report, SimBuilder};
 use crate::actors::ActorContext;
 use crate::api::ApiServer;
@@ -53,8 +54,15 @@ async fn simulate(world: &SimBuilder, seed: u64) -> Result<Report, Failure> {
 
     let mut tasks = Vec::new();
     for (name, factory) in &world.controllers {
-        let client = server.traced(trace.clone(), name).client(&world.namespace);
-        tasks.push(tokio::spawn(factory(client)));
+        let process = Supervised {
+            name: name.clone(),
+            factory: Arc::clone(factory),
+            server: server.traced(trace.clone(), name),
+            namespace: world.namespace.clone(),
+            trace: trace.clone(),
+            restart_after: world.faults.restart_after,
+        };
+        tasks.push(tokio::spawn(supervise(process)));
     }
     for (index, actor) in (1u64..).zip(&world.actors) {
         let ctx = ActorContext {
