@@ -154,7 +154,7 @@ impl ApiServer {
         if on_status {
             // The status endpoint reads the whole object and writes only its status.
             return match (&parts.method, addressed) {
-                (&Method::GET, Some(at)) => handlers::get(cluster, rt, &at, view),
+                (&Method::GET, Some(at)) => stale(view, handlers::get(cluster, rt, &at, view)),
                 (&Method::PUT, Some(at)) => handlers::replace_status(cluster, rt, &at, &body),
                 (&Method::PATCH, Some(at)) => {
                     patching::patch(cluster, rt, &at, content_type, &body, PatchTarget::Status)
