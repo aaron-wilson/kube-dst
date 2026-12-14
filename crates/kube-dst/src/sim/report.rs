@@ -69,10 +69,14 @@ impl fmt::Display for Failure {
             self.at.as_secs_f64()
         )?;
         let replay = self.replay.as_deref();
-        let test = replay.and_then(|r| r.test.as_deref()).unwrap_or("");
+        // Outside the test harness there is no test name to narrow the run to.
+        let test = replay
+            .and_then(|r| r.test.as_deref())
+            .map(|test| format!(" {test}"))
+            .unwrap_or_default();
         write!(
             f,
-            "\n  replay:  KUBE_DST_SEED={:#x} cargo test {test}",
+            "\n  replay:  KUBE_DST_SEED={:#x} cargo test{test}",
             self.seed
         )?;
         match replay.and_then(|r| r.trace_file.as_ref()) {
