@@ -56,8 +56,8 @@ The request path is short and boring on purpose:
    anything else is `404 NotFound`, as on a real server.
 2. **Dispatch by verb.** `GET` on a name is a read, `GET` on a collection is a
    list, `POST` on a collection is a create, `PUT` on a name is a replace,
-   `DELETE` on a name is a delete. `GET` and `PUT` on `{name}/status` read the
-   object and replace only its status.
+   `DELETE` on a name is a delete, `PATCH` on a name is a patch. `GET`, `PUT`
+   and `PATCH` on `{name}/status` read the object and change only its status.
 3. **Apply to ground truth.** The store holds every object as JSON keyed by
    group/version/kind, namespace and name in ordered maps. It assigns `uid`,
    `resourceVersion` and `generateName` suffixes, and enforces the same
@@ -83,10 +83,10 @@ then has two phases:
 1. **Replay.** Send every logged change after `N` for the watched kind and
    namespace. Without a version (or `0`), send the current objects as synthetic
    `ADDED` events instead, as a real server does.
-2. **Follow.** Park until the store's version advances, then send the new log
-   entries. Each store write publishes the new version on a tokio `watch`
-   channel; a watch marks the version seen *before* reading the log, so a write
-   that lands between the read and the wait still wakes it.
+2. **Follow.** Park until the store changes, then send the new log entries.
+   Each store write wakes every parked watch through a tokio `Notify`; a watch
+   registers for the next wake-up *before* reading the log, so a write that
+   lands between the read and the wait still wakes it.
 
 The stream ends when `timeoutSeconds` elapses — in tokio time, so under a paused
 clock a 290-second watch "lasts" 290 virtual seconds and costs nothing. kube's
@@ -109,7 +109,7 @@ Sim::builder()
     .controller("backup", move |client| backup_operator::run(client, scheduler.clone()))
     .actor(actors::create(nightly))
     .actor(actors::job_completer(Duration::from_secs(2)))   // stand-in for the kubelet
-    .always("at most one Job per Backup", |w| /* judged on ground truth */ true)
+    .always("at most one Job per Backup", at_most_one_job_per_backup)   // judged on ground truth
     .seed(7)
     .run();
 ```
@@ -120,7 +120,7 @@ broken invariant, the step and virtual time, a command that replays exactly
 that seed, and a saved JSON-lines trace:
 
 ```
-FAIL seed=0x2 (3/100): "at most one Job per Backup" violated at step 5 (virtual t=0.1s)
+FAIL seed=0x2 (3/100): "at most one Job per Backup" violated at step 5 (virtual t=0.5s)
   replay:  KUBE_DST_SEED=0x2 cargo test backup_operator_is_safe
   trace:   target/kube-dst/0x2.trace.jsonl
 ```
@@ -162,8 +162,8 @@ invariant can say "every registration belongs to a Backup that still exists".
 Each run starts by resetting it, so one fake serves many seeds.
 
 Actors write to ground truth directly rather than through the API, so the
-simulated user, the stand-in kubelet and later the chaos monkey are never the
-ones the faults are aimed at. Invariants see a `World`, a typed read-only view of
+simulated user and the stand-in kubelet are never the ones the faults are
+aimed at. Invariants see a `World`, a typed read-only view of
 ground truth, never a controller's cache. They run while the store is still
 locked after each change, so they judge exactly the state that change produced.
 The first violation stops the run and reports the seed, the invariant, the
@@ -210,9 +210,12 @@ A failure is only useful if it replays. The rules that make that true:
   shard a waiter registers on with a thread-local random number, which makes
   wake-up order differ between runs. Watches are woken through a `Notify`
   instead, which wakes waiters in a fixed order.
-- **Seeded dependency jitter.** kube-runtime's retry backoff adds jitter drawn
-  from the thread's `fastrand` generator. The runner seeds that generator from
-  the run's seed, so even a controller's retry timing replays.
+- **Seeded dependency jitter.** kube-runtime builds its retry backoff with the
+  `backon` crate, which draws jitter from the thread's `fastrand` generator.
+  kube-dst depends on `fastrand` only to reach that generator: the runner seeds
+  it from the run's seed, so even a controller's retry timing replays. The
+  pinned `fastrand` must stay the version `backon` resolves to, or the seed
+  lands in a generator nobody draws from.
 - **A clock on the grid.** A paused tokio clock starts a fraction of a
   millisecond off the timer wheel's millisecond grid, by however long the
   runtime took to start. The runner sleeps one virtual millisecond before
@@ -273,24 +276,29 @@ The example operator's first planted bug: it looks for its Backup's Job with a
 list that may be answered from cache (`resourceVersion=0`), and creates a Job
 with `generateName` when it finds none. The default fault-free run, and the runs
 with injected write errors, never show it. With stale reads at 30%, watch drops
-at 5%, watch delays at 10% and compaction every 10 seconds, 42 of seeds 0–99
-broke "at most one Job per Backup". Seed `0x2`, from the trace:
+at 5%, watch delays at 10% and compaction every 10 seconds, 41 of seeds 0–99
+broke "at most one Job per Backup" (9 more failed "every Backup is registered
+and done" once the world settled). Seed `0x2`, from the trace:
 
 ```
-{"change":"ADDED","object":"Job default/nightly-6lsh8","rv":3,"t_ms":35}
-{"client":"backup","request":"POST /apis/batch/v1/namespaces/default/jobs?","status":201,"t_ms":35}
-{"client":"backup","fault":"watch of Backup dropped","t_ms":45}
-{"client":"backup","request":"PUT /apis/backup.example.com/v1/namespaces/default/backups/nightly/status?","status":409,"t_ms":52}
-{"client":"backup","fault":"stale read at rv 0","request":"GET /apis/batch/v1/namespaces/default/jobs?&labelSelector=backup.example.com%2Fbackup%3Dnightly&resourceVersion=0&resourceVersionMatch=NotOlderThan","status":200,"t_ms":55}
-{"change":"ADDED","object":"Job default/nightly-qvdck","rv":5,"t_ms":64}
-{"step":5,"t_ms":64,"violated":"at most one Job per Backup"}
+{"change":"ADDED","object":"Job default/nightly-6lsh8","rv":3,"t_ms":40}
+{"client":"backup","request":"POST /apis/batch/v1/namespaces/default/jobs?","status":201,"t_ms":40}
+{"change":"MODIFIED","object":"Backup default/nightly","rv":4,"t_ms":50}
+{"client":"backup","request":"PUT /apis/backup.example.com/v1/namespaces/default/backups/nightly/status?","status":200,"t_ms":50}
+{"client":"backup","fault":"watch of Backup dropped","t_ms":50}
+{"client":"backup","fault":"watch of Backup delayed 473 ms","t_ms":57}
+{"client":"backup","request":"PUT /apis/backup.example.com/v1/namespaces/default/backups/nightly/status?","status":409,"t_ms":63}
+{"client":"backup","fault":"stale read at rv 0","request":"GET /apis/batch/v1/namespaces/default/jobs?&labelSelector=backup.example.com%2Fbackup%3Dnightly&resourceVersion=0&resourceVersionMatch=NotOlderThan","status":200,"t_ms":540}
+{"change":"ADDED","object":"Job default/nightly-qvdck","rv":5,"t_ms":544}
+{"step":5,"t_ms":544,"violated":"at most one Job per Backup"}
 ```
 
-The first reconcile creates `nightly-6lsh8`. The Backup watch drops, so the
-next reconcile works from an old copy of the Backup and its status write
-conflicts. The retry lists Jobs from cache, gets a state from before
-`nightly-6lsh8` existed, and creates `nightly-qvdck`. A fixed Job name would
-have turned the second create into a harmless `409 AlreadyExists`.
+The first reconcile creates `nightly-6lsh8` and writes its status. The Backup
+watch drops before delivering that write (and the watch that replaces it is
+held back), so the next reconcile works from an old copy of the Backup and its
+status write conflicts. The retry lists Jobs from cache, gets a state from
+before `nightly-6lsh8` existed, and creates `nightly-qvdck`. A fixed Job name
+would have turned the second create into a harmless `409 AlreadyExists`.
 
 **Fixed** by naming the Job `{backup}-run`. The buggy variant is kept behind a
 flag, and seed `0x2` still breaks it the same way, which proves the faults that
@@ -308,7 +316,7 @@ scheduler. Seed `0x1`, from the trace:
 {"actor":"delete-nightly","detail":"nightly","event":"deleted","t_ms":20000}
 {"change":"MODIFIED","object":"Backup default/nightly","rv":8,"t_ms":20003}
 {"change":"DELETED","object":"Backup default/nightly","rv":9,"t_ms":20003}
-{"change":"DELETED","object":"Job default/nightly-q5q7f","rv":10,"t_ms":20003}
+{"change":"DELETED","object":"Job default/nightly-run","rv":10,"t_ms":20003}
 {"client":"backup","request":"PUT /apis/backup.example.com/v1/namespaces/default/backups/nightly?","status":200,"t_ms":20003}
 {"fault":"crash before the response was seen","t_ms":20003}
 {"client":"backup","event":"crashed","incarnation":1,"t_ms":20003}
@@ -428,8 +436,8 @@ yet.
   crash that could land during the call, so the example's fake scheduler waits
   a few virtual milliseconds per call, like the network round trip it replaces.
 - **Refuse what you do not simulate.** Silently accepting a request the simulator
-  does not model (a dry run, a label selector, a patch type) produces a test that passes for the
-  wrong reason. A clear error is a better simulator than a plausible lie.
+  does not model (a dry run, an unsupported selector, a patch type) produces a
+  test that passes for the wrong reason. A clear error is a better simulator than a plausible lie.
 
 ## Prior art
 

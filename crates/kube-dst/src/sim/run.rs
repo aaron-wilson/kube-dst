@@ -42,8 +42,9 @@ pub(super) fn run(world: &SimBuilder, seed: u64, keep: Option<BTreeSet<u64>>) ->
 }
 
 async fn simulate(world: &SimBuilder, seed: u64, keep: Option<BTreeSet<u64>>) -> Outcome {
-    // kube-runtime's retry backoff draws jitter from this thread's `fastrand`
-    // generator; seeding it makes the jitter part of the replay.
+    // kube-runtime's retry backoff (the `backon` crate) draws jitter from this
+    // thread's `fastrand` generator; seeding it makes the jitter part of the
+    // replay.
     fastrand::seed(seed);
     // The paused clock starts a fraction of a millisecond off the timer
     // wheel's grid; one tick puts it on the grid, so timings do not depend on

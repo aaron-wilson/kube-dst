@@ -18,7 +18,8 @@ only covers the failures you already thought of. With kube-dst:
 
 ```rust
 // From examples/backup-operator/tests/simulation.rs, abridged: SchedulerState
-// shows the fake scheduler to invariants, nightly() builds a Backup.
+// shows the fake scheduler to invariants, nightly() builds a Backup, and the two
+// invariant functions read ground truth through a `World`.
 #[test]
 fn backup_operator_is_safe() {
     let scheduler = Arc::new(FakeScheduler::default());
@@ -31,8 +32,8 @@ fn backup_operator_is_safe() {
         .actor(actors::create(nightly()))
         .actor(actors::job_completer(Duration::from_secs(2)))
         .faults(Faults::default().stale_reads(0.3).watch_drops(0.05).crash_restarts(0.02))
-        .always("at most one Job per Backup", |w| /* ground truth */ true)
-        .eventually("no registration outlives its Backup", |w| /* ground truth */ true)
+        .always("at most one Job per Backup", at_most_one_job_per_backup)
+        .eventually("no registration outlives its Backup", no_registration_outlives_its_backup)
         .seeds(0..100)
         .run();
 }
